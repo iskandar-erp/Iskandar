@@ -543,7 +543,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "iskandar-api"
-version = "0.1.0-alpha"
+version = "0.2.0-alpha"
 dependencies = [
  "axum",
  "iskandar-core",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "iskandar-cli"
-version = "0.1.0-alpha"
+version = "0.2.0-alpha"
 dependencies = [
  "axum",
  "clap",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "iskandar-core"
-version = "0.1.0-alpha"
+version = "0.2.0-alpha"
 dependencies = [
  "async-trait",
  "chrono",
@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "iskandar-microsip"
-version = "0.1.0-alpha"
+version = "0.2.0-alpha"
 dependencies = [
  "async-trait",
  "chrono",
