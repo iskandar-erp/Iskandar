@@ -10,6 +10,9 @@
 
 pub mod models;
 
+#[cfg(any(windows, test))]
+mod texto;
+
 #[cfg(windows)]
 pub mod dll;
 #[cfg(windows)]

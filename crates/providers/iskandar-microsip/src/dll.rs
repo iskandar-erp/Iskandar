@@ -26,6 +26,8 @@ use iskandar_core::{IskandarError, Result};
 use libloading::{Library, Symbol};
 use rust_decimal::Decimal;
 
+use crate::texto::decodificar;
+
 /// Código de error nativo de la API (0 = sin error).
 pub type ErrCode = i32;
 
@@ -341,10 +343,7 @@ impl RowReader {
                 message: format!("error leyendo campo '{name}'"),
             });
         }
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        // La DLL puede devolver Windows-1252 en mensajes de error;
-        // los datos de usuario suelen ser ASCII/UTF-8.
-        Ok(String::from_utf8_lossy(&buf[..end]).trim().to_owned())
+        Ok(decodificar(&buf).trim().to_owned())
     }
 
     /// Lee un campo de texto; retorna `None` si está vacío o hay error.
@@ -694,7 +693,7 @@ impl MicrosipDll {
         // Preparar CStrings de parámetros antes del bloque unsafe.
         let c_params: Vec<(CString, CString)> = params
             .iter()
-            .map(|(n, v)| Ok((cstring(n)?, cstring(v)?)))
+            .map(|(n, v)| Ok((cstring(n)?, cstring_ansi(v)?)))
             .collect::<Result<_>>()?;
 
         // SAFETY: todas las firmas validadas contra ApiMspBasicaExt.cs.
@@ -1247,10 +1246,7 @@ impl MicrosipDll {
         // SAFETY: buffer de 1024 bytes válido durante la llamada.
         // La DLL escribe hasta el null-terminator; leemos hasta él abajo.
         unsafe { get_msg(buf.as_mut_ptr() as *mut c_char) };
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        // Nota: la DLL puede devolver Windows-1252; si aparecen acentos
-        // rotos, decodificar con encoding_rs en lugar de UTF-8.
-        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+        Some(decodificar(&buf))
     }
 
     /// Convierte un código de retorno de una función del módulo de
@@ -1275,8 +1271,7 @@ impl MicrosipDll {
         // SAFETY: buffer de 1024 bytes válido durante la llamada, mismo
         // patrón que last_error_message().
         unsafe { get_msg(buf.as_mut_ptr() as *mut c_char) };
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+        Some(decodificar(&buf))
     }
 
     /// Convierte un código de retorno de una función del módulo de Cxc en
@@ -1301,8 +1296,7 @@ impl MicrosipDll {
         // SAFETY: buffer de 1024 bytes válido durante la llamada, mismo
         // patrón que last_error_message()/ve_last_error_message().
         unsafe { get_msg(buf.as_mut_ptr() as *mut c_char) };
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+        Some(decodificar(&buf))
     }
 }
 
