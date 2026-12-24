@@ -82,16 +82,8 @@ fn config_usa_credenciales_de_fabrica(config: &MicrosipConfig) -> bool {
 /// fábrica, sin importar qué credencial tenga configurada Iskandar. Cierra
 /// la conexión de inmediato, éxito o no.
 ///
-/// Distingue dos motivos de fallo de `dll.connect()`:
-/// - `IskandarError::Provider { .. }`: `DBConnect` corrió y Firebird
-///   respondió limpio con un `ErrCode` de rechazo (según `check()` en
-///   `dll.rs`, que convierte cualquier código != 0 en este variant). Es la
-///   respuesta ESPERADA cuando la credencial de fábrica no funciona —
-///   `Ok(false)`, no es un error del audit.
-/// - Cualquier otro `IskandarError` (p. ej. `Connection`, si `NewDB`/`NewTrn`
-///   fallan antes de siquiera intentar `DBConnect`, o el símbolo no existe):
-///   el probe no pudo correr, no es una respuesta sobre la credencial —
-///   se propaga como `AuditError::Unreachable`.
+/// Que falle NO basta para concluir que la credencial fue rechazada: ver
+/// [`acepta_credencial_de_fabrica`].
 ///
 /// VALIDADO EN VIVO (2026-09-03) contra `ApiMicrosip2025.dll` y un Firebird
 /// real (`TEST_PRUEBAS.FDB`, target `i686-pc-windows-msvc`):
@@ -99,25 +91,46 @@ fn config_usa_credenciales_de_fabrica(config: &MicrosipConfig) -> bool {
 ///   limpio, sin colgarse.
 /// - Credencial incorrecta → `DBConnect` regresa en ~0.24s con
 ///   `IskandarError::Provider { code: 4, message: "...El nombre de usuario o
-///   la contraseña son inválidos..." }` — cae en la rama esperada, sin
-///   `panic!`, sin colgar el proceso ni dejar transacción/sesión huérfana.
+///   la contraseña son inválidos..." }`, sin `panic!` y sin colgar el proceso.
 async fn probe_factory_creds_activo(
     dll: &Arc<MicrosipDll>,
     config: &MicrosipConfig,
 ) -> Result<bool, AuditError> {
     let dll = dll.clone();
-    let db_path = config.db_path.clone();
+    let config = config.clone();
 
-    run_blocking(move || match dll.connect(&db_path, SYSDBA_USUARIO, SYSDBA_PASSWORD_FABRICA) {
-        Ok(handle) => {
+    run_blocking(move || {
+        acepta_credencial_de_fabrica(&config, |usuario, password| {
+            let handle = dll.connect(&config.db_path, usuario, password)?;
             dll.disconnect(handle).ok();
-            Ok(true)
-        }
-        Err(IskandarError::Provider { .. }) => Ok(false),
-        Err(e) => Err(e),
+            Ok(())
+        })
     })
     .await
     .map_err(|e| AuditError::Unreachable(e.to_string()))
+}
+
+/// Decide si el servidor acepta la credencial de fábrica. `conectar` recibe
+/// usuario y contraseña, e intenta abrir y cerrar una conexión.
+///
+/// `DBConnect` devuelve `IskandarError::Provider` tanto si Firebird rechaza la
+/// credencial como si está apagado o la ruta no existe. Para distinguirlo sin
+/// depender del código ni del texto del error, se prueba también la credencial
+/// configurada:
+/// - si entra, el servidor responde y rechazó la de fábrica: `Ok(false)`;
+/// - si tampoco entra, no se comprobó nada: se devuelve ese error, para que
+///   la auditoría falle en vez de dar un falso "sin hallazgos".
+fn acepta_credencial_de_fabrica(
+    config: &MicrosipConfig,
+    mut conectar: impl FnMut(&str, &str) -> Result<(), IskandarError>,
+) -> Result<bool, IskandarError> {
+    match conectar(SYSDBA_USUARIO, SYSDBA_PASSWORD_FABRICA) {
+        Ok(()) => Ok(true),
+        Err(IskandarError::Provider { .. }) => {
+            conectar(&config.usuario, &config.password).map(|()| false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn finding_factory_creds_active(db_path: &str) -> Finding {
@@ -204,5 +217,58 @@ fn finding_factory_creds_config() -> Finding {
         // iskandar-cli al cargar iskandar.waivers.toml, no aquí (este
         // módulo no sabe de archivos de waiver).
         waived: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> MicrosipConfig {
+        serde_json::from_value(serde_json::json!({
+            "dll_path": "ApiMicrosip.dll",
+            "db_path": "PRUEBAS.FDB",
+            "usuario": "ISKANDAR",
+            "password": "configurada",
+        }))
+        .unwrap()
+    }
+
+    fn rechazo() -> IskandarError {
+        IskandarError::Provider { code: 4, message: "no se pudo conectar".into() }
+    }
+
+    #[test]
+    fn detecta_la_credencial_de_fabrica_activa() {
+        let r = acepta_credencial_de_fabrica(&config(), |usuario, password| {
+            assert_eq!((usuario, password), (SYSDBA_USUARIO, SYSDBA_PASSWORD_FABRICA));
+            Ok(())
+        });
+        assert!(r.unwrap());
+    }
+
+    #[test]
+    fn solo_descarta_la_de_fabrica_si_entra_la_configurada() {
+        let r = acepta_credencial_de_fabrica(&config(), |usuario, password| {
+            if (usuario, password) == ("ISKANDAR", "configurada") { Ok(()) } else { Err(rechazo()) }
+        });
+        assert!(!r.unwrap());
+    }
+
+    #[test]
+    fn sin_ninguna_conexion_es_error() {
+        let r = acepta_credencial_de_fabrica(&config(), |_, _| Err(rechazo()));
+        assert!(matches!(r, Err(IskandarError::Provider { code: 4, .. })));
+    }
+
+    #[test]
+    fn si_la_dll_falla_no_hace_otro_intento() {
+        let mut intentos = 0;
+        let r = acepta_credencial_de_fabrica(&config(), |_, _| {
+            intentos += 1;
+            Err(IskandarError::Connection("NewDB() falló".into()))
+        });
+        assert!(matches!(r, Err(IskandarError::Connection(_))));
+        assert_eq!(intentos, 1);
     }
 }

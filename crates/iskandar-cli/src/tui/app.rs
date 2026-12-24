@@ -37,7 +37,7 @@ impl Vista {
         }
     }
 
-    fn con_filtro(self) -> bool {
+    pub fn con_filtro(self) -> bool {
         matches!(self, Vista::Esquema | Vista::Clientes | Vista::Articulos)
     }
 
@@ -121,6 +121,10 @@ pub struct App {
     providers: Vec<InfoProvider>,
     actual: usize,
     pub vista: Vista,
+    /// Entrada marcada en la navegación. Solo difiere de `vista` en Inicio,
+    /// donde las flechas la mueven y Enter la abre.
+    pub menu: usize,
+    pub ayuda: bool,
     pub datos: Datos,
     /// Texto en edición; `None` si no se está escribiendo un filtro.
     pub edicion: Option<String>,
@@ -163,6 +167,8 @@ impl App {
             providers,
             actual,
             vista,
+            menu: vista as usize,
+            ayuda: false,
             datos: Datos::default(),
             edicion: None,
             desplazamiento: 0,
@@ -302,7 +308,12 @@ impl App {
         if self.edicion.is_some() {
             return self.tecla_en_filtro(tecla, ctrl);
         }
+        if self.ayuda {
+            self.ayuda = false;
+            return;
+        }
         match tecla.code {
+            KeyCode::F(1) | KeyCode::Char('?') => self.ayuda = true,
             KeyCode::Char('q') => self.salir = true,
             KeyCode::Char(c @ '1'..='5') => {
                 self.ir_a(Vista::TODAS[c as usize - '1' as usize]);
@@ -311,6 +322,13 @@ impl App {
             KeyCode::BackTab | KeyCode::Left => {
                 self.ir_a(self.vista.mover(Vista::TODAS.len() - 1))
             }
+            KeyCode::Down | KeyCode::Char('j') if self.vista == Vista::Inicio => {
+                self.menu = (self.menu + 1).min(Vista::TODAS.len() - 1);
+            }
+            KeyCode::Up | KeyCode::Char('k') if self.vista == Vista::Inicio => {
+                self.menu = self.menu.saturating_sub(1);
+            }
+            KeyCode::Enter if self.vista == Vista::Inicio => self.ir_a(Vista::TODAS[self.menu]),
             KeyCode::Down | KeyCode::Char('j') => self.seleccionar(|i, _| i + 1),
             KeyCode::Up | KeyCode::Char('k') => self.seleccionar(|i, _| i.saturating_sub(1)),
             KeyCode::PageDown => self.seleccionar(|i, _| i + PAGINA),
@@ -320,11 +338,12 @@ impl App {
             KeyCode::Char('J') => self.desplazamiento = self.desplazamiento.saturating_add(1),
             KeyCode::Char('K') => self.desplazamiento = self.desplazamiento.saturating_sub(1),
             KeyCode::Enter if self.vista == Vista::Esquema => self.abrir_tabla(),
-            KeyCode::Char('/') if self.vista.con_filtro() => {
+            KeyCode::F(2) | KeyCode::Char('/') if self.vista.con_filtro() => {
                 self.edicion = Some(self.filtro().to_string());
             }
+            KeyCode::Esc if self.filtro().is_empty() => self.salir = true,
             KeyCode::Esc => self.aplicar_filtro(String::new()),
-            KeyCode::Char('r') => self.recargar(),
+            KeyCode::F(3) | KeyCode::Char('r') => self.recargar(),
             KeyCode::Char('p') if self.hay_varios_providers() => {
                 self.actual = (self.actual + 1) % self.providers.len();
                 self.datos = Datos::default();
@@ -356,9 +375,12 @@ impl App {
     }
 
     fn ir_a(&mut self, vista: Vista) {
+        self.menu = vista as usize;
         if vista != self.vista {
             self.vista = vista;
             self.desplazamiento = 0;
+            // Sus datos pudieron llegar mientras se veía otra vista.
+            self.ajustar_seleccion();
         }
     }
 
@@ -574,5 +596,40 @@ pub mod tests {
         // Esc quita el filtro.
         pulsar(&mut a, "\u{1b}");
         assert_eq!(a.tablas_visibles().len(), 3);
+        // Sin filtro que quitar, sale.
+        assert!(!a.salir);
+        pulsar(&mut a, "\u{1b}");
+        assert!(a.salir);
+    }
+
+    #[tokio::test]
+    async fn marca_la_primera_fila_de_lo_cargado_desde_otra_vista() {
+        let mut a = app(Vista::Inicio);
+        a.recibir(0, Respuesta::Auditoria(Ok(reporte(Disposition::Informational).await)));
+        pulsar(&mut a, "2");
+        assert_eq!(a.seleccion().selected(), Some(0));
+    }
+
+    #[test]
+    fn el_menu_de_inicio_se_recorre_y_abre_vistas() {
+        let mut a = app(Vista::Inicio);
+        pulsar(&mut a, "kjjj");
+        assert_eq!((a.vista, a.menu), (Vista::Inicio, 3));
+        pulsar(&mut a, "\n");
+        assert_eq!(a.vista, Vista::Clientes);
+        // En las demás vistas las flechas mueven la lista, no el menú.
+        pulsar(&mut a, "j");
+        assert_eq!(a.menu, 3);
+        a.tecla(KeyEvent::from(KeyCode::F(2)));
+        assert!(a.edicion.is_some());
+    }
+
+    #[test]
+    fn cualquier_tecla_cierra_la_ayuda_sin_hacer_nada_mas() {
+        let mut a = app(Vista::Inicio);
+        a.tecla(KeyEvent::from(KeyCode::F(1)));
+        assert!(a.ayuda);
+        pulsar(&mut a, "q");
+        assert!(!a.ayuda && !a.salir);
     }
 }
