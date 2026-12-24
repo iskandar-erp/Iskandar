@@ -396,31 +396,46 @@ fn datos(frame: &mut Frame, area: Rect, app: &mut App) {
         if sin_datos(frame, area, titulo, &app.datos.clientes) {
             return;
         }
-        let filas = app.datos.clientes.lista().into_iter().flatten().map(|c| {
-            Row::new([
-                c.id.to_string(),
-                c.nombre.clone(),
-                c.id_fiscal.as_ref().map(|f| f.valor.clone()).unwrap_or_default(),
-                c.telefono.clone().unwrap_or_default(),
-                c.email.clone().unwrap_or_default(),
-            ])
-        });
+        let titulos = ["ID", "Nombre", "ID fiscal", "Teléfono", "Correo"];
+        let clientes = app.datos.clientes.lista().into_iter().flatten();
+        let filas: Vec<[String; 5]> = clientes
+            .map(|c| {
+                [
+                    c.id.to_string(),
+                    c.nombre.clone(),
+                    c.id_fiscal
+                        .as_ref()
+                        .map(|f| f.valor.clone())
+                        .unwrap_or_default(),
+                    c.telefono.clone().unwrap_or_default(),
+                    c.email.clone().unwrap_or_default(),
+                ]
+            })
+            .collect();
+        let ancho = |i: usize| ancho_completo(area, titulos[i], filas.iter().map(|f| &f[i]));
+        let anchos = vec![
+            ancho(0),
+            Constraint::Fill(3),
+            ancho(2),
+            ancho(3),
+            Constraint::Fill(2),
+        ];
         (
-            filas.collect(),
-            Row::new(["ID", "Nombre", "ID fiscal", "Teléfono", "Correo"]),
-            vec![
-                Constraint::Length(8),
-                Constraint::Fill(3),
-                Constraint::Length(14),
-                Constraint::Length(14),
-                Constraint::Fill(2),
-            ],
+            filas.into_iter().map(Row::new).collect(),
+            Row::new(titulos),
+            anchos,
         )
     } else {
         if sin_datos(frame, area, titulo, &app.datos.articulos) {
             return;
         }
-        let filas = app.datos.articulos.lista().into_iter().flatten().map(|a| {
+        let articulos = app
+            .datos
+            .articulos
+            .lista()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let filas = articulos.iter().map(|a| {
             let numero = |d: &Option<_>| d.map_or("—".into(), |d: rust_decimal::Decimal| d.to_string());
             Row::new([
                 Cell::from(a.id.to_string()),
@@ -438,7 +453,7 @@ fn datos(frame: &mut Frame, area: Rect, app: &mut App) {
                 Cell::from(Line::from("Existencia").right_aligned()),
             ]),
             vec![
-                Constraint::Length(8),
+                ancho_completo(area, "ID", articulos.iter().map(|a| a.id.to_string())),
                 Constraint::Fill(1),
                 Constraint::Length(14),
                 Constraint::Length(12),
@@ -457,6 +472,24 @@ fn datos(frame: &mut Frame, area: Rect, app: &mut App) {
         return mensaje(frame, area, &titulo, "Sin resultados.");
     }
     tabla(frame, area, app, &titulo, Some(encabezado.bold()), filas, &anchos);
+}
+
+/// Ancho para que los valores de una columna quepan enteros, hasta un cuarto
+/// de la pantalla: a un identificador cortado no se le nota que lo está.
+fn ancho_completo(
+    area: Rect,
+    titulo: &str,
+    valores: impl Iterator<Item = impl AsRef<str>>,
+) -> Constraint {
+    let ancho = |texto: &str| Span::raw(texto).width();
+    let maximo = valores
+        .map(|v| ancho(v.as_ref()))
+        .fold(ancho(titulo), usize::max);
+    Constraint::Length(
+        u16::try_from(maximo)
+            .unwrap_or(u16::MAX)
+            .min(area.width / 4),
+    )
 }
 
 /// Tabla con la selección de la vista actual.
@@ -516,7 +549,10 @@ fn alto_envuelto(lineas: &[Line], ancho: u16) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use iskandar_core::{Disposition, EsquemaModule, EstadoConexion};
+    use iskandar_core::models::{EntidadId, IdFiscal, Pais};
+    use iskandar_core::{
+        ClientesModule, Disposition, EsquemaModule, EstadoConexion, InventarioModule,
+    };
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -569,6 +605,43 @@ mod tests {
         a.recibir(0, Respuesta::Columnas("CLIENTES".into(), Demo.columnas("CLIENTES").await.map_err(|e| e.to_string())));
         let p = pantalla(&mut a, 80, 24);
         assert!(p.contains("CLIENTES (2 columnas)") && p.contains("VARCHAR(200)"), "{p}");
+    }
+
+    /// A un RFC cortado no se le nota que le falta el final.
+    #[tokio::test]
+    async fn las_listas_muestran_completos_los_identificadores() {
+        // RFC con guiones, como los guarda Microsip, y CURP (los genéricos).
+        let fiscales = ["XAXX-010101-000", "XEXX010101HNEXXXA4"];
+        let (telefono, id) = ("(55) 5555-0100 x12", "CTE-000000042");
+        let mut clientes = Demo.listar(Default::default()).await.unwrap();
+        for (c, valor) in clientes.iter_mut().zip(fiscales) {
+            c.id_fiscal = Some(IdFiscal {
+                pais: Pais::Mexico,
+                valor: valor.into(),
+            });
+        }
+        clientes[2].telefono = Some(telefono.into());
+        clientes[3].id = EntidadId::Texto(id.into());
+
+        let mut a = app(Vista::Clientes);
+        a.recibir(
+            0,
+            Respuesta::Auditoria(Ok(reporte(Disposition::Informational).await)),
+        );
+        a.recibir(0, Respuesta::Clientes("".into(), Ok(clientes)));
+        for ancho in [80, 160] {
+            let p = pantalla(&mut a, ancho, 24);
+            for valor in fiscales.into_iter().chain([telefono, id]) {
+                assert!(p.contains(valor), "falta {valor} en:\n{p}");
+            }
+        }
+
+        let mut articulos = Demo.articulos(Default::default()).await.unwrap();
+        articulos[0].id = EntidadId::Texto(id.into());
+        a.vista = Vista::Articulos;
+        a.recibir(0, Respuesta::Articulos("".into(), Ok(articulos)));
+        let p = pantalla(&mut a, 80, 24);
+        assert!(p.contains(id), "falta {id} en:\n{p}");
     }
 
     /// Una terminal diminuta no debe causar un panic en ninguna vista.
