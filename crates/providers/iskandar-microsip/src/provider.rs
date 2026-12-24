@@ -287,6 +287,8 @@ const DEFAULT_OTROS_CARGOS: Decimal = Decimal::ZERO;
 /// (Refer.md L747-748).
 const DEFAULT_PCTJE_COMIS: Decimal = Decimal::NEGATIVE_ONE;
 /// 0 = condición de pago asociada al cliente. Documentado (Refer.md L761).
+/// SUPUESTO NO VERIFICADO: que con ImporteCobro = -1 la factura quede pagada
+/// aunque la condición del cliente sea a crédito.
 const DEFAULT_COND_PAGO_ID: i32 = 0;
 /// 0 = vendedor asociado al cliente. Documentado (Refer.md L744).
 const DEFAULT_VENDEDOR_ID: i32 = 0;
@@ -406,15 +408,7 @@ fn mapear_nueva_factura(factura: &NuevaFactura) -> Result<FacturaParams> {
     let impto_sustituto_id = extra_i32(extra, "ImptoSustitutoId", DEFAULT_IMPTO_SUSTITUTO_ID)?;
     let descripcion_cobro = extra_string(extra, "DescripcionCobro", DEFAULT_DESCRIPCION_COBRO)?;
 
-    // ImporteCobro: DELIBERADAMENTE SIN DEFAULT. -1 registra el cobro
-    // TOTAL de la factura automáticamente (Refer.md L774); no existe
-    // ningún sentinela documentado para "no registrar cobro" en una
-    // factura a crédito válida (no PPD). Defaultear a -1 marcaría
-    // silenciosamente cualquier factura a crédito como pagada en su
-    // totalidad — corrupción de cuentas por cobrar reales. Decisión
-    // confirmada con el supervisor: exigir que el llamador lo especifique
-    // explícitamente, sin inventar 0 ni -1.
-    let importe_cobro = importe_cobro_requerido(extra)?;
+    let importe_cobro = importe_cobro(factura.condicion_pago, extra)?;
 
     let lista_parametros = lista_de_parametros(extra, CLAVES_LISTA_PARAMETROS)?;
 
@@ -631,24 +625,38 @@ pub(crate) fn extra_string(extra: &Extra, clave: &str, default: &str) -> Result<
     }
 }
 
-/// ImporteCobro es el único parámetro de `extra` sin default seguro —
-/// ver el comentario extenso en `mapear_nueva_factura`. Error de
-/// validación explícito si falta, nunca un 0/-1 adivinado.
-fn importe_cobro_requerido(extra: &Extra) -> Result<f64> {
-    if !extra.contains_key("ImporteCobro") {
-        return Err(IskandarError::Validation(
-            "extra.ImporteCobro es obligatorio y no tiene default seguro: -1 registra \
-             el cobro TOTAL de la factura automáticamente; no existe ningún sentinela \
-             documentado para \"sin cobro\" en una factura a crédito válida. \
-             Especifícalo explícitamente (-1 para contado total, o el importe exacto \
-             a cobrar hoy; 0 es un SUPUESTO NO VERIFICADO — no lo asumas sin probarlo \
-             contra una base de PRUEBAS)."
-                .into(),
-        ));
-    }
-    // -1 es el sentinela documentado ("cobra el total"), no un monto.
-    let importe = extra_dec(extra, "ImporteCobro", Decimal::NEGATIVE_ONE)?;
-    o_automatico("ImporteCobro", importe, cobro_a_dll)
+/// ImporteCobro: cuánto se cobra al registrar la factura.
+///
+/// -1 registra el cobro TOTAL (Refer.md L774); es lo que significa contado.
+/// Para crédito NO HAY DEFAULT, deliberadamente: no existe ningún sentinela
+/// documentado para "no registrar cobro" en una factura a crédito válida (no
+/// PPD), y equivocarse la marcaría como pagada — corrupción de cuentas por
+/// cobrar reales. El llamador tiene que decir el importe.
+fn importe_cobro(condicion: Option<CondicionPago>, extra: &Extra) -> Result<f64> {
+    use CondicionPago::{Contado, Credito};
+
+    let total = Decimal::NEGATIVE_ONE;
+    let importe = match extra.get("ImporteCobro") {
+        Some(_) => Some(extra_dec(extra, "ImporteCobro", total)?),
+        None => None,
+    };
+    let mensaje = match (condicion, importe) {
+        (Some(Contado), Some(i)) if i != total => {
+            "una factura de contado registra el cobro total: quita extra.ImporteCobro"
+        }
+        (Some(Credito), Some(i)) if i == total => {
+            "extra.ImporteCobro = -1 registra el cobro total: eso es contado, no crédito"
+        }
+        (Some(Contado), _) => return Ok(-1.0),
+        (_, Some(i)) => return o_automatico("ImporteCobro", i, cobro_a_dll),
+        (Some(Credito), None) => {
+            "una factura a crédito en Microsip necesita extra.ImporteCobro: cuánto se cobra \
+             hoy. Que 0 signifique \"sin cobro\" es un SUPUESTO NO VERIFICADO: pruébalo antes \
+             contra una base de PRUEBAS"
+        }
+        (None, None) => "falta condicion_pago: \"contado\" o \"credito\"",
+    };
+    Err(IskandarError::Validation(mensaje.into()))
 }
 
 /// Rechaza las claves de `extra` que ninguna lista conoce: una mal escrita
@@ -890,6 +898,7 @@ mod tests {
             fecha: None,
             folio: None,
             moneda: None,
+            condicion_pago: None,
             descripcion: None,
             extra: extra(extra_),
         }
@@ -1058,4 +1067,46 @@ mod tests {
         assert_eq!(p.lista_parametros.len(), 5);
     }
 
+    fn cobro(condicion_pago: Option<CondicionPago>, extra: serde_json::Value) -> Result<f64> {
+        mapear_nueva_factura(&NuevaFactura {
+            condicion_pago,
+            ..factura(extra)
+        })
+        .map(|p| p.importe_cobro)
+    }
+
+    /// El ejemplo del README, tal como llega por la API.
+    #[test]
+    fn contado_registra_el_cobro_total() {
+        let factura = serde_json::from_value(json!({
+            "cliente_id": 1042,
+            "condicion_pago": "contado",
+            "renglones": [{"articulo_id": 88, "unidades": 3}]
+        }));
+        let p = mapear_nueva_factura(&factura.unwrap()).unwrap();
+        assert_eq!(p.importe_cobro, -1.0);
+        assert_eq!(p.renglones[0].precio_unitario, DEFAULT_PRECIO_UNITARIO);
+    }
+
+    /// El manual no dice qué ImporteCobro significa "sin cobro". Suponerlo
+    /// podría dar por pagada una factura a crédito.
+    #[test]
+    fn credito_exige_decir_cuanto_se_cobra_hoy() {
+        let credito = Some(CondicionPago::Credito);
+        let e = cobro(credito, json!({})).unwrap_err().to_string();
+        assert!(e.contains("extra.ImporteCobro"), "{e}");
+        assert_eq!(cobro(credito, json!({"ImporteCobro": 0})).unwrap(), 0.0);
+        assert_eq!(
+            cobro(credito, json!({"ImporteCobro": 100.5})).unwrap(),
+            10050.0
+        );
+    }
+
+    #[test]
+    fn sin_condicion_de_pago_o_con_una_contradictoria_es_error() {
+        let e = cobro(None, json!({})).unwrap_err().to_string();
+        assert!(e.contains("condicion_pago"), "{e}");
+        assert!(cobro(Some(CondicionPago::Contado), json!({"ImporteCobro": 100})).is_err());
+        assert!(cobro(Some(CondicionPago::Credito), json!({"ImporteCobro": -1})).is_err());
+    }
 }

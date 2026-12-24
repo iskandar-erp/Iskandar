@@ -6,10 +6,21 @@ use serde::{Deserialize, Serialize};
 
 use super::common::{EntidadId, Extra, Moneda, Renglon};
 
+/// Si la factura queda cobrada al registrarla o con saldo por cobrar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CondicionPago {
+    Contado,
+    Credito,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NuevaFactura {
     pub cliente_id: EntidadId,
+    /// `None` = sin indicar. El provider que no pueda deducirla debe
+    /// rechazar la factura: suponerla corrompe las cuentas por cobrar.
+    pub condicion_pago: Option<CondicionPago>,
     /// `None` = fecha del día según el ERP.
     pub fecha: Option<NaiveDate>,
     /// `None` = folio automático (serie por defecto del ERP).
