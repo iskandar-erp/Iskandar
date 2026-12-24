@@ -39,8 +39,8 @@ use crate::dll::MicrosipDll;
 use crate::models::MicrosipConfig;
 use crate::provider::run_blocking;
 
-const F_FACTORY_CREDS_ACTIVE: FindingId = FindingId("F-MSIP-FACTORY-CREDS-ACTIVE");
-const F_FACTORY_CREDS_CONFIG: FindingId = FindingId("F-MSIP-FACTORY-CREDS-CONFIG");
+const F_FACTORY_CREDS_ACTIVE: FindingId = FindingId::new("F-MSIP-FACTORY-CREDS-ACTIVE");
+const F_FACTORY_CREDS_CONFIG: FindingId = FindingId::new("F-MSIP-FACTORY-CREDS-CONFIG");
 
 /// Credencial de fábrica de Firebird, documentada públicamente por Firebird
 /// mismo (no es un secreto de Microsip). El probe activo es la señal fuerte
@@ -66,7 +66,7 @@ impl SecurityAudit for SecurityMicrosip {
             findings.push(finding_factory_creds_active(&self.config.db_path));
         }
 
-        Ok(AuditReport { provider: "microsip", findings })
+        Ok(AuditReport { provider: "microsip".into(), findings })
     }
 }
 

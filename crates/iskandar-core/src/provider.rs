@@ -72,6 +72,12 @@ pub trait ERPProvider: Send + Sync {
         None
     }
 
+    /// Estructura de la base del ERP, para diagnóstico y para mapear
+    /// entidades nuevas. Solo metadatos: no expone filas.
+    fn esquema(&self) -> Option<&dyn EsquemaModule> {
+        None
+    }
+
     /// Qué módulos anuncia este provider. Útil para discovery
     /// (`GET /api/providers`).
     fn capacidades(&self) -> Capacidades {
@@ -84,6 +90,7 @@ pub trait ERPProvider: Send + Sync {
             cxc: self.cxc().is_some(),
             contabilidad: self.contabilidad().is_some(),
             security: self.security().is_some(),
+            esquema: self.esquema().is_some(),
         }
     }
 }
@@ -98,6 +105,52 @@ pub struct Capacidades {
     pub cxc: bool,
     pub contabilidad: bool,
     pub security: bool,
+    /// `default`: un servidor anterior a este campo no lo envía.
+    #[serde(default)]
+    pub esquema: bool,
+}
+
+/// Resultado de probar un provider. Una conexión fallida es un resultado,
+/// no un `Err`: el resto de los datos del provider sigue siendo útil.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EstadoConexion {
+    pub provider: String,
+    pub version: String,
+    pub capacidades: Capacidades,
+    pub conexion: Conexion,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Conexion {
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+impl EstadoConexion {
+    pub async fn probar(provider: &dyn ERPProvider) -> Self {
+        let error = provider.probar_conexion().await.err().map(|e| e.to_string());
+        Self {
+            provider: provider.name().to_string(),
+            version: provider.version(),
+            capacidades: provider.capacidades(),
+            conexion: Conexion { ok: error.is_none(), error },
+        }
+    }
+}
+
+/// Columna de una tabla de la base del ERP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Columna {
+    pub nombre: String,
+    pub tipo: String,
+}
+
+#[async_trait]
+pub trait EsquemaModule: Send + Sync {
+    async fn tablas(&self) -> Result<Vec<String>>;
+    /// Columnas de `tabla`, en su orden. [`IskandarError::NotFound`] si la
+    /// tabla no existe.
+    async fn columnas(&self, tabla: &str) -> Result<Vec<Columna>>;
 }
 
 #[async_trait]

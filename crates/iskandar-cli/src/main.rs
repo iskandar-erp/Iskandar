@@ -4,6 +4,7 @@
 //! iskandar init --provider microsip --dll-path "C:\Microsip\ApiMicrosip.dll"
 //! iskandar serve --port 8080
 //! iskandar test --provider microsip --json
+//! iskandar tui --url http://127.0.0.1:8080
 //! ```
 //!
 //! ## Contrato para scripts y agentes
@@ -17,25 +18,31 @@
 //!   `schema`), 2 = `audit` encontró
 //!   hallazgos bloqueantes.
 
+mod cliente;
 mod config;
+mod demo;
 mod operaciones;
 mod salida;
+mod tui;
 
 use std::collections::HashMap;
 use std::error::Error;
+use std::io::IsTerminal;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use serde::Serialize;
 use tracing_subscriber::EnvFilter;
 
 use iskandar_api::ApiState;
-use iskandar_core::ProviderRegistry;
+use iskandar_core::{ERPProvider, ProviderRegistry};
 
+use cliente::{ClienteApi, ENV_TOKEN};
 use config::{aplicar_waivers, load_config, load_waivers};
-use operaciones::ConsultaEsquema;
+use operaciones::{ConsultaEsquema, Esquema};
 use salida::{formatear_conexion, formatear_esquema, formatear_reporte};
 
 /// La operación falló, o los argumentos son inválidos.
@@ -56,8 +63,15 @@ struct Cli {
     #[arg(long, global = true, default_value = "iskandar.toml")]
     config: PathBuf,
 
+    /// Usa un Iskandar remoto (`iskandar serve`) en vez de la configuración
+    /// local, p. ej. http://127.0.0.1:8080. Aplica a tui, test, audit y
+    /// schema. El token se toma de ISKANDAR_API_TOKEN.
+    #[arg(long, global = true, env = "ISKANDAR_URL")]
+    url: Option<String>,
+
+    /// Sin subcomando, en una terminal interactiva, abre la TUI.
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -82,6 +96,22 @@ enum Command {
         /// Puerto; si se omite, usa el de la configuración (default 8080).
         #[arg(long)]
         port: Option<u16>,
+        /// Dirección donde escuchar. Usa 127.0.0.1 si solo te conectas desde
+        /// este equipo o por un túnel SSH: el tráfico no va cifrado.
+        #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::UNSPECIFIED))]
+        host: IpAddr,
+    },
+    /// Abre la interfaz de terminal (solo lectura).
+    Tui {
+        /// Provider que se muestra primero.
+        #[arg(long)]
+        provider: Option<String>,
+        /// Vista inicial.
+        #[arg(long, value_enum, default_value_t)]
+        vista: tui::Vista,
+        /// Usa datos de ejemplo, sin configuración ni ERP.
+        #[arg(long, conflicts_with = "url")]
+        demo: bool,
     },
     /// Prueba la conexión de un provider configurado.
     Test {
@@ -130,14 +160,6 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // stdout es solo para resultados: un log ahí invalidaría el `--json`.
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) => {
@@ -147,6 +169,17 @@ async fn main() -> ExitCode {
             return if e.use_stderr() { SALIDA_ERROR.into() } else { ExitCode::SUCCESS };
         }
     };
+
+    // stdout es solo para resultados: un log ahí invalidaría el `--json`. En
+    // la TUI no hay logs: se dibujarían encima de la pantalla.
+    if !matches!(cli.command, None | Some(Command::Tui { .. })) {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            )
+            .init();
+    }
 
     match ejecutar(cli).await {
         Ok(codigo) => codigo,
@@ -162,20 +195,57 @@ async fn main() -> ExitCode {
 
 async fn ejecutar(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
     let config = &cli.config;
-    match cli.command {
+    let command = match cli.command {
+        Some(c) => c,
+        // Nunca abrir la TUI ante un script o un agente: se quedarían
+        // esperando. Tampoco si no hay nada que mostrar.
+        None if hay_terminal() && (cli.url.is_some() || config.exists()) => {
+            Command::Tui { provider: None, vista: Default::default(), demo: false }
+        }
+        None => {
+            Cli::command().print_help()?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
+    let remoto = match (&cli.url, &command) {
+        (_, Command::Init { .. } | Command::Serve { .. }) | (None, _) => None,
+        (Some(url), _) => Some(conectar(url)?),
+    };
+    match command {
         Command::Init { provider, dll_path, usuario, password } => {
             init(config, &provider, dll_path.as_deref(), &usuario, password.as_deref())?;
         }
-        Command::Serve { port } => serve(config, port).await?,
+        Command::Serve { port, host } => serve(config, host, port).await?,
+        Command::Tui { provider, vista, demo } => {
+            if !hay_terminal() {
+                return Err("la TUI necesita una terminal interactiva; para scripts y agentes usa \
+                            test, audit o schema con --json"
+                    .into());
+            }
+            let (api, avisos) = match remoto {
+                Some(api) => (api, Vec::new()),
+                None => api_local(config, demo)?,
+            };
+            tui::ejecutar(api, provider, vista, avisos).await?;
+            // Sin esto, el runtime esperaría a que termine cualquier consulta
+            // en curso (hasta un minuto) antes de devolver la terminal.
+            std::process::exit(0);
+        }
         Command::Test { provider, json } => {
-            let estado = operaciones::probar(&build_registry(), config, &provider).await?;
+            let estado = match &remoto {
+                Some(api) => api.conexion(&provider).await?,
+                None => operaciones::probar(&build_registry(), config, &provider).await?,
+            };
             imprimir(&estado, json, formatear_conexion)?;
             if !estado.conexion.ok {
                 return Ok(SALIDA_ERROR.into());
             }
         }
         Command::Audit { provider, json } => {
-            let reporte = operaciones::auditar(&build_registry(), config, &provider).await?;
+            let reporte = match &remoto {
+                Some(api) => api.auditoria(&provider).await?,
+                None => operaciones::auditar(&build_registry(), config, &provider).await?,
+            };
             imprimir(&reporte, json, formatear_reporte)?;
             if !reporte.gate().is_clear() {
                 return Ok(SALIDA_BLOQUEADO.into());
@@ -183,11 +253,89 @@ async fn ejecutar(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
         }
         Command::Schema { provider, tabla, valores, muestra, json } => {
             let consulta = ConsultaEsquema::new(tabla, valores, muestra);
-            let esquema = operaciones::esquema(config, &provider, consulta).await?;
+            let esquema = match &remoto {
+                Some(api) => esquema_remoto(api, &provider, consulta).await?,
+                None => {
+                    operaciones::esquema(&build_registry(), config, &provider, consulta).await?
+                }
+            };
             imprimir(&esquema, json, formatear_esquema)?;
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn hay_terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+fn conectar(url: &str) -> Result<ClienteApi, Box<dyn Error>> {
+    let token = std::env::var(ENV_TOKEN)
+        .ok()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| format!("para usar --url define {ENV_TOKEN} con el token del servidor"))?;
+    let api = ClienteApi::http(url, token)?;
+    if api.sin_cifrar() {
+        eprintln!(
+            "aviso: la conexión con {} no va cifrada: el token y los datos son visibles en la red",
+            api.origen()
+        );
+    }
+    Ok(api)
+}
+
+/// API dentro del proceso con los providers de la configuración. Los que no
+/// se pueden crear se devuelven como avisos, para mostrarlos en la TUI.
+fn api_local(config_path: &Path, demo: bool) -> Result<(ClienteApi, Vec<String>), Box<dyn Error>> {
+    let mut avisos = Vec::new();
+    let mut providers: HashMap<String, Arc<dyn ERPProvider>> = HashMap::new();
+    let mut waivers = Vec::new();
+    if demo {
+        providers.insert("demo".into(), Arc::new(demo::Demo));
+    } else {
+        let registry = build_registry();
+        waivers = load_waivers(config_path)?;
+        for (name, provider_config) in &load_config(config_path)?.providers {
+            match registry.create(name, provider_config) {
+                Ok(p) => {
+                    providers.insert(name.clone(), p);
+                }
+                Err(e) => avisos.push(format!("{name}: {}", operaciones::explicar(e, name))),
+            }
+        }
+        if providers.is_empty() {
+            return Err(match avisos.is_empty() {
+                true => format!("no hay providers en '{}'", config_path.display()),
+                false => avisos.join("; "),
+            }
+            .into());
+        }
+    }
+    // El router vive en este proceso y no abre puertos: el token solo tiene
+    // que coincidir en ambos lados.
+    let token = "en-proceso".to_string();
+    let state = ApiState::new(providers, token.clone())
+        .con_ajuste_de_reporte(move |r| aplicar_waivers(r, &waivers));
+    Ok((ClienteApi::en_proceso(iskandar_api::router(Arc::new(state)), token), avisos))
+}
+
+async fn esquema_remoto(
+    api: &ClienteApi,
+    provider: &str,
+    consulta: ConsultaEsquema,
+) -> Result<Esquema, Box<dyn Error>> {
+    match consulta {
+        ConsultaEsquema::Tablas => Ok(Esquema::Tablas { tablas: api.tablas(provider).await? }),
+        ConsultaEsquema::Columnas { tabla } => Ok(Esquema::Columnas {
+            columnas: api.columnas(provider, &tabla).await?,
+            tabla: tabla.to_uppercase(),
+        }),
+        ConsultaEsquema::Valores { .. } | ConsultaEsquema::Muestra { .. } => {
+            Err("--valores y --muestra leen datos de cualquier tabla: solo funcionan en el equipo \
+                 donde corre el ERP, no con --url"
+                .into())
+        }
+    }
 }
 
 /// Escribe un resultado en stdout, como JSON o con su formato de texto.
@@ -206,13 +354,13 @@ fn imprimir<T: Serialize>(
 
 /// Providers compilados en este binario.
 fn build_registry() -> ProviderRegistry {
-    #[allow(unused_mut)]
     let mut registry = ProviderRegistry::new();
     #[cfg(windows)]
     registry.register(
         "microsip",
         Box::new(iskandar_microsip::MicrosipProvider::from_provider_config),
     );
+    registry.register("demo", Box::new(|_| Ok(Arc::new(demo::Demo))));
     registry
 }
 
@@ -267,7 +415,11 @@ validar_precio_minimo = false
     Ok(())
 }
 
-async fn serve(config_path: &Path, port: Option<u16>) -> Result<(), Box<dyn Error>> {
+async fn serve(
+    config_path: &Path,
+    host: IpAddr,
+    port: Option<u16>,
+) -> Result<(), Box<dyn Error>> {
     let config = load_config(config_path)?;
     let registry = build_registry();
     let waivers = load_waivers(config_path)?;
@@ -338,11 +490,13 @@ async fn serve(config_path: &Path, port: Option<u16>) -> Result<(), Box<dyn Erro
         })?;
 
     let port = port.unwrap_or(config.server.port);
-    let state = Arc::new(ApiState::new(providers, api_token));
+    let state = ApiState::new(providers, api_token)
+        .con_ajuste_de_reporte(move |r| aplicar_waivers(r, &waivers));
+    let state = Arc::new(state);
     let app = iskandar_api::router(state);
 
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
-    tracing::info!("Iskandar escuchando en http://0.0.0.0:{port}");
+    let listener = tokio::net::TcpListener::bind((host, port)).await?;
+    tracing::info!("Iskandar escuchando en http://{}", listener.local_addr()?);
     axum::serve(listener, app).await?;
     Ok(())
 }

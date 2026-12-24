@@ -5,10 +5,10 @@
 
 use std::fmt::Write as _;
 
-use iskandar_core::{AuditReport, Finding};
+use iskandar_core::{AuditReport, Conexion, EstadoConexion};
 use serde::Serialize;
 
-use crate::operaciones::{Conexion, Esquema, EstadoConexion};
+use crate::operaciones::Esquema;
 
 /// JSON indentado y solo con ASCII. PowerShell decodifica lo que recibe por
 /// pipe con la página de códigos de la consola (p. ej. 850), lo que dañaría
@@ -94,12 +94,7 @@ pub fn formatear_reporte(report: &AuditReport) -> String {
         let _ = writeln!(out, "(sin hallazgos)");
     }
 
-    // Bloqueantes primero, luego por severidad descendente — es el orden
-    // en que a un operador le urge leerlos.
-    let mut ordenados: Vec<&Finding> = report.findings.iter().collect();
-    ordenados.sort_by_key(|f| (!f.is_blocking(), std::cmp::Reverse(f.severity)));
-
-    for f in ordenados {
+    for f in report.ordenados() {
         let disp = if f.is_blocking() { "BLOCKING" } else { "informational" };
         let _ = writeln!(out, "[{:?} / {disp}] {} ({})", f.severity, f.title, f.id.0);
         let _ = writeln!(out, "  {}", f.detail);
@@ -122,7 +117,7 @@ pub fn formatear_reporte(report: &AuditReport) -> String {
             let _ = writeln!(out, "gate: CLEAR");
         }
         iskandar_core::GateOutcome::Blocked { blockers } => {
-            let ids: Vec<&str> = blockers.iter().map(|b| b.0).collect();
+            let ids: Vec<&str> = blockers.iter().map(|b| b.0.as_ref()).collect();
             let _ = writeln!(out, "gate: BLOCKED — bloqueantes: {ids:?}");
         }
     }

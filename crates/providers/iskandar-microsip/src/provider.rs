@@ -8,8 +8,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use iskandar_core::models::*;
 use iskandar_core::{
-    ClientesModule, CxcModule, ERPProvider, FacturasModule, InventarioModule, IskandarError,
-    ProviderConfig, Result, SecurityAudit,
+    ClientesModule, Columna, CxcModule, ERPProvider, EsquemaModule, FacturasModule,
+    InventarioModule, IskandarError, ProviderConfig, Result, SecurityAudit,
 };
 
 use chrono::{Local, NaiveDate};
@@ -102,6 +102,10 @@ impl ERPProvider for MicrosipProvider {
 
     fn inventario(&self) -> Option<&dyn InventarioModule> {
         Some(&self.articulos)
+    }
+
+    fn esquema(&self) -> Option<&dyn EsquemaModule> {
+        Some(self)
     }
 
     fn cxc(&self) -> Option<&dyn CxcModule> {
@@ -566,11 +570,20 @@ pub(crate) fn valor_json_a_texto(v: &serde_json::Value) -> String {
     }
 }
 
-/// Columna de una tabla Firebird, para el subcomando `iskandar schema`.
-#[derive(Debug)]
-pub struct CampoSchema {
-    pub nombre: String,
-    pub tipo: String,
+#[async_trait]
+impl EsquemaModule for MicrosipProvider {
+    async fn tablas(&self) -> Result<Vec<String>> {
+        self.listar_tablas().await
+    }
+
+    async fn columnas(&self, tabla: &str) -> Result<Vec<Columna>> {
+        let columnas = self.describir_tabla(tabla).await?;
+        // El catálogo de Firebird responde vacío, sin error, si no existe.
+        if columnas.is_empty() {
+            return Err(IskandarError::NotFound(format!("tabla '{}'", tabla.to_uppercase())));
+        }
+        Ok(columnas)
+    }
 }
 
 impl MicrosipProvider {
@@ -596,7 +609,7 @@ impl MicrosipProvider {
     }
 
     /// Describe las columnas de una tabla (nombre y tipo Firebird).
-    pub async fn describir_tabla(&self, tabla: &str) -> Result<Vec<CampoSchema>> {
+    pub async fn describir_tabla(&self, tabla: &str) -> Result<Vec<Columna>> {
         let dll = self.dll.clone();
         let config = self.config.clone();
         let tabla = tabla.to_uppercase();
@@ -624,7 +637,7 @@ impl MicrosipProvider {
                     // la escala real de un campo monetario, solo adivinarla.
                     let escala = row.int_field("ESCALA").unwrap_or(0);
                     let subtipo = row.int_field("SUBTIPO").unwrap_or(0);
-                    Ok(CampoSchema {
+                    Ok(Columna {
                         nombre,
                         tipo: tipo_firebird(tipo_id, longitud, subtipo, escala),
                     })

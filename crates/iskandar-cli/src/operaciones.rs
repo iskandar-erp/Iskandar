@@ -3,42 +3,24 @@
 
 use std::error::Error;
 use std::path::Path;
+use std::sync::Arc;
 
-use iskandar_core::{AuditReport, Capacidades, ProviderConfig, ProviderRegistry};
+use iskandar_core::{
+    AuditReport, Columna, ERPClient, ERPProvider, EstadoConexion, IskandarError, ProviderConfig,
+    ProviderRegistry,
+};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
 use crate::config::{aplicar_waivers, load_config, load_waivers};
-
-/// Resultado de `iskandar test`. Una conexión fallida es un resultado, no
-/// un `Err`: el resto de los datos del provider sigue siendo útil.
-#[derive(Debug, Serialize)]
-pub struct EstadoConexion {
-    pub provider: &'static str,
-    pub version: String,
-    pub capacidades: Capacidades,
-    pub conexion: Conexion,
-}
-
-#[derive(Debug, Serialize)]
-pub struct Conexion {
-    pub ok: bool,
-    pub error: Option<String>,
-}
 
 pub async fn probar(
     registry: &ProviderRegistry,
     config_path: &Path,
     provider_name: &str,
 ) -> Result<EstadoConexion, Box<dyn Error>> {
-    let provider = registry.create(provider_name, &config_de(config_path, provider_name)?)?;
-    let error = provider.probar_conexion().await.err().map(|e| e.to_string());
-    Ok(EstadoConexion {
-        provider: provider.name(),
-        version: provider.version(),
-        capacidades: provider.capacidades(),
-        conexion: Conexion { ok: error.is_none(), error },
-    })
+    let provider = crear(registry, config_path, provider_name)?;
+    Ok(EstadoConexion::probar(provider.as_ref()).await)
 }
 
 /// Corre el gate hacia afuera bajo demanda (fuera del boot de `serve`), con
@@ -48,7 +30,7 @@ pub async fn auditar(
     config_path: &Path,
     provider_name: &str,
 ) -> Result<AuditReport, Box<dyn Error>> {
-    let provider = registry.create(provider_name, &config_de(config_path, provider_name)?)?;
+    let provider = crear(registry, config_path, provider_name)?;
     let security = provider.security().ok_or_else(|| {
         format!(
             "el provider '{provider_name}' no implementa auditoría de seguridad \
@@ -63,7 +45,6 @@ pub async fn auditar(
 
 /// Qué parte del esquema se pide, según los flags de `iskandar schema`.
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(not(windows), allow(dead_code))]
 pub enum ConsultaEsquema {
     Tablas,
     Columnas { tabla: String },
@@ -94,12 +75,6 @@ pub enum Esquema {
     Muestra { tabla: String, filas: Vec<Fila> },
 }
 
-#[derive(Debug, Serialize)]
-pub struct Columna {
-    pub nombre: String,
-    pub tipo: String,
-}
-
 /// Fila de muestra: pares campo/valor en el orden de la tabla. En JSON es
 /// un objeto con todos los valores como texto, tal como los da el ERP.
 #[derive(Debug)]
@@ -115,17 +90,43 @@ impl Serialize for Fila {
     }
 }
 
-#[cfg(not(windows))]
 pub async fn esquema(
+    registry: &ProviderRegistry,
+    config_path: &Path,
+    provider_name: &str,
+    consulta: ConsultaEsquema,
+) -> Result<Esquema, Box<dyn Error>> {
+    match consulta {
+        ConsultaEsquema::Tablas => {
+            let client = ERPClient::new(crear(registry, config_path, provider_name)?);
+            Ok(Esquema::Tablas { tablas: client.esquema()?.tablas().await? })
+        }
+        ConsultaEsquema::Columnas { tabla } => {
+            let client = ERPClient::new(crear(registry, config_path, provider_name)?);
+            Ok(Esquema::Columnas {
+                columnas: client.esquema()?.columnas(&tabla).await?,
+                tabla: tabla.to_uppercase(),
+            })
+        }
+        ConsultaEsquema::Valores { .. } | ConsultaEsquema::Muestra { .. } => {
+            datos_microsip(config_path, provider_name, consulta).await
+        }
+    }
+}
+
+/// `--valores` y `--muestra` leen datos, no metadatos: son diagnóstico local
+/// de Microsip y por eso no forman parte de `EsquemaModule` ni de la API.
+#[cfg(not(windows))]
+async fn datos_microsip(
     _config_path: &Path,
     _provider_name: &str,
     _consulta: ConsultaEsquema,
 ) -> Result<Esquema, Box<dyn Error>> {
-    Err("el subcomando schema solo está disponible en Windows (requiere ApiMicrosip.dll)".into())
+    Err("--valores y --muestra solo están disponibles en Windows (requieren ApiMicrosip.dll)".into())
 }
 
 #[cfg(windows)]
-pub async fn esquema(
+async fn datos_microsip(
     config_path: &Path,
     provider_name: &str,
     consulta: ConsultaEsquema,
@@ -133,52 +134,57 @@ pub async fn esquema(
     let provider_config = config_de(config_path, provider_name)?;
     if provider_name != "microsip" {
         return Err(format!(
-            "schema solo soporta el provider 'microsip' por ahora (recibido: '{provider_name}')"
+            "--valores y --muestra solo soportan el provider 'microsip' (recibido: \
+             '{provider_name}')"
         )
         .into());
     }
-
     let microsip_config = provider_config.typed::<iskandar_microsip::MicrosipConfig>()?;
     let provider = iskandar_microsip::MicrosipProvider::new(microsip_config)?;
 
-    // El catálogo de Firebird responde vacío, sin error, si la tabla no existe.
-    let existe = |n: usize, tabla: &str| -> Result<(), Box<dyn Error>> {
-        if n == 0 {
-            return Err(format!("la tabla '{}' no existe", tabla.to_uppercase()).into());
-        }
-        Ok(())
-    };
-
-    Ok(match consulta {
-        ConsultaEsquema::Tablas => Esquema::Tablas { tablas: provider.listar_tablas().await? },
-        ConsultaEsquema::Columnas { tabla } => {
-            let campos = provider.describir_tabla(&tabla).await?;
-            existe(campos.len(), &tabla)?;
-            Esquema::Columnas {
-                columnas: campos
-                    .into_iter()
-                    .map(|c| Columna { nombre: c.nombre, tipo: c.tipo })
-                    .collect(),
-                tabla: tabla.to_uppercase(),
-            }
-        }
-        ConsultaEsquema::Valores { tabla, campo } => Esquema::Valores {
+    match consulta {
+        ConsultaEsquema::Valores { tabla, campo } => Ok(Esquema::Valores {
             valores: provider.valores_distintos(&tabla, &campo).await?,
             tabla: tabla.to_uppercase(),
             campo: campo.to_uppercase(),
-        },
+        }),
         ConsultaEsquema::Muestra { tabla, limite } => {
             let filas = provider.muestra_tabla(&tabla, limite).await?;
             if filas.is_empty() {
-                // Distinguir una tabla vacía de una que no existe.
-                existe(provider.describir_tabla(&tabla).await?.len(), &tabla)?;
+                // Falla si la tabla no existe; si solo está vacía, sigue.
+                iskandar_core::EsquemaModule::columnas(&provider, &tabla).await?;
             }
-            Esquema::Muestra {
+            Ok(Esquema::Muestra {
                 filas: filas.into_iter().map(Fila).collect(),
                 tabla: tabla.to_uppercase(),
-            }
+            })
         }
-    })
+        ConsultaEsquema::Tablas | ConsultaEsquema::Columnas { .. } => {
+            unreachable!("las resuelve `esquema` con EsquemaModule")
+        }
+    }
+}
+
+fn crear(
+    registry: &ProviderRegistry,
+    config_path: &Path,
+    provider_name: &str,
+) -> Result<Arc<dyn ERPProvider>, Box<dyn Error>> {
+    let config = config_de(config_path, provider_name)?;
+    registry.create(provider_name, &config).map_err(|e| explicar(e, provider_name))
+}
+
+/// Microsip fuera de Windows no está "sin registrar" por un error del
+/// usuario: hay que decirle cómo sí puede usarlo.
+pub fn explicar(e: IskandarError, provider_name: &str) -> Box<dyn Error> {
+    match e {
+        IskandarError::UnknownProvider(_) if provider_name == "microsip" && !cfg!(windows) => {
+            "el provider 'microsip' solo corre en Windows: conéctate con --url a un Iskandar que \
+             esté corriendo allá (`iskandar serve`)"
+                .into()
+        }
+        e => e.into(),
+    }
 }
 
 /// Sección `[providers.<nombre>]` del archivo de configuración.
@@ -195,12 +201,11 @@ fn config_de(config_path: &Path, provider_name: &str) -> Result<ProviderConfig, 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::Arc;
 
     use async_trait::async_trait;
     use iskandar_core::models::Pais;
     use iskandar_core::{
-        AuditError, Disposition, ERPProvider, Finding, FindingId, IskandarError, Remediation,
+        AuditError, Disposition, Finding, FindingId, Remediation,
         Reverify, SecurityAudit, Severity,
     };
     use serde_json::json;
@@ -240,9 +245,9 @@ mod tests {
     impl SecurityAudit for Falso {
         async fn security_audit(&self) -> Result<AuditReport, AuditError> {
             Ok(AuditReport {
-                provider: "falso",
+                provider: "falso".into(),
                 findings: vec![Finding {
-                    id: FindingId("falso.hallazgo"),
+                    id: FindingId::new("falso.hallazgo"),
                     title: "t".into(),
                     detail: "d".into(),
                     severity: Severity::High,

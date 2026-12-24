@@ -75,7 +75,7 @@ iskandar/
 └── crates/
     ├── iskandar-core/              # Trait ERPProvider + ERPClient + modelos universales
     ├── iskandar-api/               # Rutas axum (capa HTTP opcional)
-    ├── iskandar-cli/               # Binario `iskandar` (init / serve / test)
+    ├── iskandar-cli/               # Binario `iskandar` (tui / serve / test / audit / schema)
     └── providers/
         └── iskandar-microsip/      # Wrapper libloading sobre ApiMicrosip.dll
 ```
@@ -83,6 +83,43 @@ iskandar/
 El trait `ERPProvider` define el contrato. Los providers lo implementan. Al core no le importa cómo: DLL nativa, protocolo propietario o Firebird directo, todo el `unsafe` queda contenido dentro del provider.
 
 Cada provider es un crate independiente con sus propias dependencias y su propia plataforma — Microsip necesita una DLL de Windows, Siigo necesitará un cliente REST, y ninguno contamina al resto. Contribuir un provider nuevo es crear un crate nuevo bajo `crates/providers/`, sin tocar nada más.
+
+---
+
+## Uso
+
+```bash
+iskandar tui --demo                        # conocer la interfaz, sin ERP
+iskandar init                              # crea iskandar.toml
+iskandar tui                               # interfaz de terminal, solo lectura
+iskandar test --provider microsip --json   # sin interfaz: scripts y agentes
+iskandar audit --provider microsip --json
+iskandar schema --provider microsip --tabla CLIENTES --json
+iskandar serve                             # API REST
+```
+
+Códigos de salida: `0` correcto, `1` error, `2` la auditoría encontró hallazgos bloqueantes.
+
+### Desde otro equipo
+
+El provider de Microsip solo corre en Windows, pero puedes usarlo desde macOS o Linux: Iskandar corre en Windows junto a la DLL y tú te conectas con `--url`.
+
+En Windows, con `ISKANDAR_API_TOKEN` definido con un valor largo y aleatorio:
+
+```powershell
+iskandar serve --host 127.0.0.1
+```
+
+En tu equipo, un túnel SSH y el mismo token (necesitas el servidor OpenSSH activo en Windows):
+
+```bash
+ssh -N -L 8080:127.0.0.1:8080 usuario@equipo-windows
+# en otra terminal
+read -rs ISKANDAR_API_TOKEN && export ISKANDAR_API_TOKEN
+iskandar tui --url http://127.0.0.1:8080
+```
+
+`--url` también funciona con `test`, `audit` y `schema` (excepto `--valores` y `--muestra`), y puede darse en `ISKANDAR_URL`. Iskandar no cifra el tráfico: sin túnel ni VPN, el token y los datos del ERP son visibles en la red. Ten en cuenta que `serve` escucha en todas las interfaces si no indicas `--host`.
 
 ---
 

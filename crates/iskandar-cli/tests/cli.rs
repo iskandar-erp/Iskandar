@@ -64,3 +64,17 @@ fn los_mensajes_no_duplican_la_palabra_error() {
     assert!(stderr.starts_with("error"), "{stderr}");
     assert!(!stderr.starts_with("error: error"), "{stderr}");
 }
+
+/// Un script o un agente no tiene terminal: la TUI lo dejaría esperando.
+#[test]
+fn sin_terminal_nunca_se_abre_la_tui() {
+    // `output()` conecta stdout a un pipe.
+    let sin_subcomando = iskandar(&["--url", "http://127.0.0.1:1"]);
+    assert_eq!(sin_subcomando.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&sin_subcomando.stdout).contains("Usage"));
+
+    let tui = iskandar(&["tui", "--demo"]);
+    assert_eq!(tui.status.code(), Some(1));
+    assert!(tui.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&tui.stderr).contains("--json"));
+}
