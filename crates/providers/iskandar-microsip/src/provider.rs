@@ -265,16 +265,14 @@ fn fecha_field(row: &RowReader, campo: &str) -> Result<NaiveDate> {
 // ============================================================================
 
 /// 0 = dirección principal del cliente. Documentado (Refer.md L722-724).
-const DEFAULT_DIR_CONSIG_ID: i64 = 0;
+const DEFAULT_DIR_CONSIG_ID: i32 = 0;
 /// 0 = almacén principal de la empresa. Documentado (Refer.md L725-727).
-const DEFAULT_ALMACEN_ID: i64 = 0;
+const DEFAULT_ALMACEN_ID: i32 = 0;
 /// SUPUESTO NO VERIFICADO: la doc no da default para TipoDscto/Descuento;
 /// 'P' + 0.0 es un no-op inequívoco (0% de descuento extra). Con
-/// TipoDscto='P' (el default), Descuento es un PORCENTAJE y no debe pasar
-/// por `dinero_a_dll` — si algún día un llamador usa TipoDscto='$' (monto
-/// fijo), Descuento pasaría a ser dinero y necesitaría la misma escala que
-/// el resto de los montos (ver `dinero_a_dll`); no se implementa ese caso
-/// condicional porque nunca se ha probado en vivo.
+/// TipoDscto='P', Descuento es un PORCENTAJE y no debe pasar por
+/// `dinero_a_dll`. TipoDscto='$' (monto fijo) se rechaza: Descuento sería
+/// dinero, necesitaría esa escala, y nunca se ha probado en vivo.
 const DEFAULT_TIPO_DSCTO: &str = "P";
 const DEFAULT_DESCUENTO: Decimal = Decimal::ZERO;
 /// Documentado como opcional (Refer.md L740).
@@ -289,13 +287,13 @@ const DEFAULT_OTROS_CARGOS: Decimal = Decimal::ZERO;
 /// (Refer.md L747-748).
 const DEFAULT_PCTJE_COMIS: Decimal = Decimal::NEGATIVE_ONE;
 /// 0 = condición de pago asociada al cliente. Documentado (Refer.md L761).
-const DEFAULT_COND_PAGO_ID: i64 = 0;
+const DEFAULT_COND_PAGO_ID: i32 = 0;
 /// 0 = vendedor asociado al cliente. Documentado (Refer.md L744).
-const DEFAULT_VENDEDOR_ID: i64 = 0;
+const DEFAULT_VENDEDOR_ID: i32 = 0;
 /// 0 = sin sustitución de impuesto. Documentado (Refer.md L768). Ambos
 /// deben ir en 0, o ambos > 0 — nunca uno solo.
-const DEFAULT_IMPTO_SUSTITUIDO_ID: i64 = 0;
-const DEFAULT_IMPTO_SUSTITUTO_ID: i64 = 0;
+const DEFAULT_IMPTO_SUSTITUIDO_ID: i32 = 0;
+const DEFAULT_IMPTO_SUSTITUTO_ID: i32 = 0;
 /// Opcional; solo tiene efecto si se registra un importe de cobro
 /// (Refer.md L770-771).
 const DEFAULT_DESCRIPCION_COBRO: &str = "";
@@ -304,6 +302,27 @@ const DEFAULT_DESCRIPCION_COBRO: &str = "";
 /// comentario de `Renglon::precio_unitario`/`descuento_pctje` en el core.
 const DEFAULT_PRECIO_UNITARIO: f64 = -1.0;
 const DEFAULT_PCTJE_DSCTO_RENGLON: f64 = -1.0;
+
+/// Claves de `extra` que son parámetros de `NuevaFactura` o llamadas propias
+/// de la DLL. Las demás válidas están en [`CLAVES_LISTA_PARAMETROS`].
+const CLAVES_EXTRA: &[&str] = &[
+    "DirConsigId",
+    "AlmacenId",
+    "TipoDscto",
+    "Descuento",
+    "OrdenCompra",
+    "Fletes",
+    "OtrosCargos",
+    "PctjeComis",
+    "CondPagoId",
+    "VendedorId",
+    "ImptoSustituidoId",
+    "ImptoSustitutoId",
+    "ImporteCobro",
+    "DescripcionCobro",
+    "DirClienteId",
+    "FormasCobroCbb",
+];
 
 /// Claves de `extra` que, si están presentes, forman el objeto
 /// `PLHandle` de `NuevaFactura` (Refer.md, sección "Parámetros de la
@@ -342,18 +361,29 @@ fn mapear_nueva_factura(factura: &NuevaFactura) -> Result<FacturaParams> {
     // `moneda`: NuevaFactura (a diferencia de NuevoPedido, que sí trae
     // MonedaId) NO tiene ningún parámetro de moneda en su firma nativa
     // (ApiMspVentasExt.pas L32-38 vs L20-23) — no hay forma de forzar la
-    // moneda de una factura por esta Api. Si el llamador pide una moneda
-    // explícita, lo ignoramos silenciosamente aquí (Microsip usará la
-    // moneda del cliente); queda documentado como limitación conocida.
-    let _ = &factura.moneda;
+    // moneda de una factura por esta Api: Microsip usa la del cliente.
+    if factura.moneda.is_some() {
+        return Err(IskandarError::Validation(
+            "Microsip factura en la moneda del cliente y su Api no permite elegir otra: \
+             quita `moneda`"
+                .into(),
+        ));
+    }
 
     let descripcion = factura.descripcion.clone().unwrap_or_default();
 
     let extra = &factura.extra;
+    validar_claves(extra, &[CLAVES_EXTRA, CLAVES_LISTA_PARAMETROS])?;
 
-    let dir_consig_id = extra_i64(extra, "DirConsigId", DEFAULT_DIR_CONSIG_ID)? as i32;
-    let almacen_id = extra_i64(extra, "AlmacenId", DEFAULT_ALMACEN_ID)? as i32;
+    let dir_consig_id = extra_i32(extra, "DirConsigId", DEFAULT_DIR_CONSIG_ID)?;
+    let almacen_id = extra_i32(extra, "AlmacenId", DEFAULT_ALMACEN_ID)?;
     let tipo_dscto = extra_string(extra, "TipoDscto", DEFAULT_TIPO_DSCTO)?;
+    if tipo_dscto != DEFAULT_TIPO_DSCTO {
+        return Err(IskandarError::Validation(format!(
+            "extra.TipoDscto solo admite '{DEFAULT_TIPO_DSCTO}' (porcentaje), recibido: \
+             '{tipo_dscto}'"
+        )));
+    }
     let descuento = pctje_a_dll(
         "Descuento",
         extra_dec(extra, "Descuento", DEFAULT_DESCUENTO)?,
@@ -370,12 +400,10 @@ fn mapear_nueva_factura(factura: &NuevaFactura) -> Result<FacturaParams> {
         extra_dec(extra, "PctjeComis", DEFAULT_PCTJE_COMIS)?,
         pctje_a_dll,
     )?;
-    let cond_pago_id = extra_i64(extra, "CondPagoId", DEFAULT_COND_PAGO_ID)? as i32;
-    let vendedor_id = extra_i64(extra, "VendedorId", DEFAULT_VENDEDOR_ID)? as i32;
-    let impto_sustituido_id =
-        extra_i64(extra, "ImptoSustituidoId", DEFAULT_IMPTO_SUSTITUIDO_ID)? as i32;
-    let impto_sustituto_id =
-        extra_i64(extra, "ImptoSustitutoId", DEFAULT_IMPTO_SUSTITUTO_ID)? as i32;
+    let cond_pago_id = extra_i32(extra, "CondPagoId", DEFAULT_COND_PAGO_ID)?;
+    let vendedor_id = extra_i32(extra, "VendedorId", DEFAULT_VENDEDOR_ID)?;
+    let impto_sustituido_id = extra_i32(extra, "ImptoSustituidoId", DEFAULT_IMPTO_SUSTITUIDO_ID)?;
+    let impto_sustituto_id = extra_i32(extra, "ImptoSustitutoId", DEFAULT_IMPTO_SUSTITUTO_ID)?;
     let descripcion_cobro = extra_string(extra, "DescripcionCobro", DEFAULT_DESCRIPCION_COBRO)?;
 
     // ImporteCobro: DELIBERADAMENTE SIN DEFAULT. -1 registra el cobro
@@ -388,18 +416,25 @@ fn mapear_nueva_factura(factura: &NuevaFactura) -> Result<FacturaParams> {
     // explícitamente, sin inventar 0 ni -1.
     let importe_cobro = importe_cobro_requerido(extra)?;
 
-    let lista_parametros = construir_lista_parametros(extra);
+    let lista_parametros = lista_de_parametros(extra, CLAVES_LISTA_PARAMETROS)?;
 
     let dir_cliente_id = extra
         .get("DirClienteId")
-        .and_then(|v| v.as_i64())
-        .map(|n| n as i32);
+        .map(|v| json_a_i32("extra.DirClienteId", v))
+        .transpose()?;
 
-    let formas_cobro_cbb: Vec<i32> = extra
-        .get("FormasCobroCbb")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|v| v.as_i64()).map(|n| n as i32).collect())
-        .unwrap_or_default();
+    let formas_cobro_cbb = match extra.get("FormasCobroCbb") {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(ids)) => ids
+            .iter()
+            .map(|v| json_a_i32("extra.FormasCobroCbb", v))
+            .collect::<Result<_>>()?,
+        Some(_) => {
+            return Err(IskandarError::Validation(
+                "extra.FormasCobroCbb debe ser una lista".into(),
+            ))
+        }
+    };
 
     let renglones = factura
         .renglones
@@ -468,11 +503,25 @@ fn mapear_renglon(renglon: &Renglon) -> Result<RenglonParams> {
 
 pub(crate) fn entidad_id_a_i32(campo: &str, id: &EntidadId) -> Result<i32> {
     match id {
-        EntidadId::Numerico(n) => Ok(*n as i32),
+        EntidadId::Numerico(n) => i64_a_i32(campo, *n),
         EntidadId::Texto(s) => Err(IskandarError::Validation(format!(
             "{campo} debe ser numérico en Microsip, recibido: '{s}'"
         ))),
     }
+}
+
+/// Los ids de Microsip son de 32 bits. Con `as`, uno más grande se
+/// convertiría en el id de otro registro.
+fn i64_a_i32(campo: &str, n: i64) -> Result<i32> {
+    i32::try_from(n)
+        .map_err(|_| IskandarError::Validation(format!("{campo} no existe en Microsip: {n}")))
+}
+
+fn json_a_i32(campo: &str, v: &serde_json::Value) -> Result<i32> {
+    let n = v
+        .as_i64()
+        .ok_or_else(|| IskandarError::Validation(format!("{campo} debe ser entero")))?;
+    i64_a_i32(campo, n)
 }
 
 pub(crate) fn dec_to_f64(campo: &str, valor: Decimal) -> Result<f64> {
@@ -555,12 +604,10 @@ fn no_negativo(campo: &str, valor: Decimal) -> Result<Decimal> {
     Ok(valor)
 }
 
-pub(crate) fn extra_i64(extra: &Extra, clave: &str, default: i64) -> Result<i64> {
+pub(crate) fn extra_i32(extra: &Extra, clave: &str, default: i32) -> Result<i32> {
     match extra.get(clave) {
         None => Ok(default),
-        Some(v) => v
-            .as_i64()
-            .ok_or_else(|| IskandarError::Validation(format!("extra.{clave} debe ser entero"))),
+        Some(v) => json_a_i32(&format!("extra.{clave}"), v),
     }
 }
 
@@ -604,27 +651,37 @@ fn importe_cobro_requerido(extra: &Extra) -> Result<f64> {
     o_automatico("ImporteCobro", importe, cobro_a_dll)
 }
 
-/// Arma los pares (nombre, valor) del objeto `PLHandle` a partir de las
-/// claves de `extra` que Microsip reconoce para `NuevaFactura`. Los
-/// valores numéricos/booleanos se serializan a texto plano (sin comillas
-/// JSON) porque `PLSetParamValue` espera `PAnsiChar` para TODOS los
-/// valores, incluidos los que son IDs (ApiMspBasicaExt.pas L170).
-fn construir_lista_parametros(extra: &Extra) -> Vec<(String, String)> {
-    CLAVES_LISTA_PARAMETROS
-        .iter()
-        .filter_map(|clave| {
-            extra.get(*clave).map(|v| (clave.to_string(), valor_json_a_texto(v)))
-        })
-        .collect()
+/// Rechaza las claves de `extra` que ninguna lista conoce: una mal escrita
+/// dejaría el documento sin ese dato y sin ningún aviso.
+pub(crate) fn validar_claves(extra: &Extra, conocidas: &[&[&str]]) -> Result<()> {
+    let conocidas = conocidas.concat();
+    match extra.keys().find(|c| !conocidas.contains(&c.as_str())) {
+        None => Ok(()),
+        Some(clave) => Err(IskandarError::Validation(format!(
+            "Microsip no reconoce extra.{clave}. Claves válidas: {}",
+            conocidas.join(", ")
+        ))),
+    }
 }
 
-pub(crate) fn valor_json_a_texto(v: &serde_json::Value) -> String {
-    match v.as_str() {
-        Some(s) => s.to_string(),
-        // Números/bools: `to_string()` de serde_json::Value ya produce
-        // la forma sin comillas para estos casos (p. ej. `42`, `true`).
-        None => v.to_string(),
-    }
+/// Arma los pares (nombre, valor) del objeto `PLHandle` con las `claves` que
+/// estén en `extra`. Todo va como texto porque `PLSetParamValue` espera
+/// `PAnsiChar` para TODOS los valores, incluidos los que son IDs
+/// (ApiMspBasicaExt.pas L170).
+pub(crate) fn lista_de_parametros(extra: &Extra, claves: &[&str]) -> Result<Vec<(String, String)>> {
+    use serde_json::Value;
+
+    claves
+        .iter()
+        .filter_map(|clave| extra.get(*clave).map(|valor| (clave.to_string(), valor)))
+        .map(|(clave, valor)| match valor {
+            Value::String(s) => Ok((clave, s.clone())),
+            Value::Number(_) => Ok((clave, valor.to_string())),
+            _ => Err(IskandarError::Validation(format!(
+                "extra.{clave} debe ser texto o número. Para sí o no, Microsip usa \"S\" o \"N\""
+            ))),
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -929,6 +986,76 @@ mod tests {
 
         let p = mapear_nueva_factura(&con_precio("0.1234")).unwrap();
         assert_eq!(p.renglones[0].precio_unitario, 12.34);
+    }
+
+    /// Con `as i32`, el cliente 2^32 + 7 se facturaba al cliente 7.
+    #[test]
+    fn un_id_de_mas_de_32_bits_es_error() {
+        const GRANDE: i64 = (1 << 32) + 7;
+        let contado = json!({"ImporteCobro": -1});
+        let mut cliente = factura(contado.clone());
+        cliente.cliente_id = GRANDE.into();
+        assert!(rechaza(cliente).contains("cliente_id"));
+
+        let mut articulo = factura(contado);
+        articulo.renglones[0].articulo_id = GRANDE.into();
+        assert!(rechaza(articulo).contains("articulo_id"));
+
+        for clave in ["AlmacenId", "DirClienteId"] {
+            let m = rechaza(factura(json!({"ImporteCobro": -1, clave: GRANDE})));
+            assert!(m.contains(clave), "{m}");
+        }
+        let m = rechaza(factura(
+            json!({"ImporteCobro": -1, "FormasCobroCbb": [1, GRANDE]}),
+        ));
+        assert!(m.contains("FormasCobroCbb"), "{m}");
+    }
+
+    /// Ignorar un dato es peor que rechazarlo: la factura sale sin él y
+    /// nadie se entera, menos aún un agente.
+    #[test]
+    fn lo_que_microsip_no_puede_cumplir_es_error() {
+        let m = rechaza(factura(json!({"ImporteCobro": -1, "USO_CDFI": "G03"})));
+        assert!(m.contains("USO_CDFI") && m.contains("USO_CFDI"), "{m}");
+
+        let mut en_dolares = factura(json!({"ImporteCobro": -1}));
+        en_dolares.moneda = Some(Moneda::USD);
+        assert!(rechaza(en_dolares).contains("moneda"));
+
+        let en_pesos = json!({"ImporteCobro": -1, "TipoDscto": "$", "Descuento": 50});
+        assert!(rechaza(factura(en_pesos)).contains("TipoDscto"));
+
+        let nulo = json!({"ImporteCobro": -1, "USO_CFDI": null});
+        assert!(rechaza(factura(nulo)).contains("USO_CFDI"));
+
+        // Llegaba a la DLL como el texto "true", que no es "S" ni "N".
+        let booleano = json!({"ImporteCobro": -1, "IMPUESTO_INCLUIDO": true});
+        let m = rechaza(factura(booleano));
+        assert!(
+            m.contains("IMPUESTO_INCLUIDO") && m.contains("\"S\""),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn las_claves_conocidas_de_extra_se_aceptan() {
+        let p = mapear_nueva_factura(&factura(json!({
+            "DirConsigId": 1, "AlmacenId": 2, "TipoDscto": "P", "Descuento": 5,
+            "OrdenCompra": "OC-1", "Fletes": 1, "OtrosCargos": 2, "PctjeComis": -1,
+            "CondPagoId": 3, "VendedorId": 4, "ImptoSustituidoId": 0, "ImptoSustitutoId": 0,
+            "ImporteCobro": -1, "DescripcionCobro": "d", "DirClienteId": 5,
+            "FormasCobroCbb": [6], "USO_CFDI": "G03", "LUGAR_EXPEDICION_ID": 7,
+            "FORMA_COBRO_ID": 8, "CENTRO_COSTO_ID": 9, "IMPUESTO_INCLUIDO": "S"
+        })))
+        .unwrap();
+        assert_eq!((p.almacen_id, p.dir_cliente_id), (2, Some(5)));
+        assert_eq!(p.formas_cobro_cbb, [6]);
+        assert_eq!(p.lista_parametros[0], ("USO_CFDI".into(), "G03".into()));
+        assert_eq!(
+            p.lista_parametros[1],
+            ("LUGAR_EXPEDICION_ID".into(), "7".into())
+        );
+        assert_eq!(p.lista_parametros.len(), 5);
     }
 
 }

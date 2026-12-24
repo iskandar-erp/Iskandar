@@ -241,6 +241,21 @@ mod tests {
         recorrer(ClienteApi::http(&(servidor("t").await + "/"), "t".into()).unwrap()).await;
     }
 
+    /// `?pagin=2` devolvía la primera página, como si hubiera funcionado.
+    #[tokio::test]
+    async fn un_parametro_mal_escrito_es_error() {
+        let api = ClienteApi::en_proceso(router("t"), "t".into());
+        for ruta in [
+            "/api/demo/clientes?pagin=2",
+            "/api/demo/inventario/articulos?limit=1",
+        ] {
+            assert!(
+                api.get::<serde_json::Value>(ruta.into()).await.is_err(),
+                "{ruta}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn token_incorrecto_se_explica() {
         let api = ClienteApi::http(&servidor("bueno").await, "malo".into()).unwrap();

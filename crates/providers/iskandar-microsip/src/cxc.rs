@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use iskandar_core::{
-    models::{Credito, EntidadId, Extra, NuevoCredito},
+    models::{Credito, EntidadId, NuevoCredito},
     CxcModule, IskandarError, Result,
 };
 
@@ -37,8 +37,8 @@ use rust_decimal::Decimal;
 use crate::dll::{AplicacionCreditoParams, CreditoParams, MicrosipDll, RowReader};
 use crate::models::MicrosipConfig;
 use crate::provider::{
-    cobro_a_dll, dinero_a_dll, entidad_id_a_i32, extra_dec, extra_i64, o_automatico,
-    run_blocking, valor_json_a_texto,
+    cobro_a_dll, dinero_a_dll, entidad_id_a_i32, extra_dec, extra_i32, lista_de_parametros,
+    o_automatico, run_blocking, validar_claves,
 };
 
 pub struct CxcMicrosip {
@@ -57,14 +57,14 @@ pub struct CxcMicrosip {
 /// del crédito no integra comisiones, este dato no importa"). El modelo
 /// universal `NuevoCredito` no tiene ningún campo de cobrador — solo
 /// llega vía `extra.CobradorId`.
-const DEFAULT_COBRADOR_ID: i64 = 0;
+const DEFAULT_COBRADOR_ID: i32 = 0;
 /// "" = folio automático (mismo sentinela documentado que en NuevaFactura).
 const DEFAULT_FOLIO: &str = "";
 /// "" = sin descripción (campo de texto libre, opcional).
 const DEFAULT_DESCRIPCION: &str = "";
 /// 0 = el cargo se identifica solo por `folio_cargo`. SUPUESTO NO
 /// VERIFICADO (ver nota extensa en `dll::AplicacionCreditoParams::cargo_id`).
-const DEFAULT_CARGO_ID: i64 = 0;
+const DEFAULT_CARGO_ID: i32 = 0;
 /// "" = sin folio de cargo explícito.
 const DEFAULT_FOLIO_CARGO: &str = "";
 /// -1.0 = "determinarlo automáticamente" (Refer.md L576). Override a 0.0
@@ -74,6 +74,10 @@ const DEFAULT_FOLIO_CARGO: &str = "";
 /// dato por-cargo (`AplicacionCargo` del modelo universal no trae este
 /// campo).
 const DEFAULT_DSCTO_PPAG: Decimal = Decimal::NEGATIVE_ONE;
+
+/// Claves de `extra` que son parámetros de `NuevoCreditoCc` o de
+/// `RenglonCreditoCc`. Las demás válidas están en [`CLAVES_LISTA_PARAMETROS`].
+const CLAVES_EXTRA: &[&str] = &["CobradorId", "DsctoPpag"];
 
 /// Claves de `extra` que, si están presentes, forman el objeto `PLHandle`
 /// de `NuevoCreditoCc` (Refer.md, sección "Parámetros de la lista",
@@ -184,7 +188,8 @@ fn mapear_nuevo_credito(credito: &NuevoCredito) -> Result<CreditoParams> {
     let descripcion = credito.descripcion.clone().unwrap_or_else(|| DEFAULT_DESCRIPCION.to_string());
 
     let extra = &credito.extra;
-    let cobrador_id = extra_i64(extra, "CobradorId", DEFAULT_COBRADOR_ID)? as i32;
+    validar_claves(extra, &[CLAVES_EXTRA, CLAVES_LISTA_PARAMETROS])?;
+    let cobrador_id = extra_i32(extra, "CobradorId", DEFAULT_COBRADOR_ID)?;
     // Es dinero ("Importe de descuento por pronto pago", Refer.md L574),
     // misma escala x100 que el resto de los montos — pero -1.0 (default) es
     // el sentinela "automático" y no debe escalarse.
@@ -194,7 +199,7 @@ fn mapear_nuevo_credito(credito: &NuevoCredito) -> Result<CreditoParams> {
         dinero_a_dll,
     )?;
 
-    let lista_parametros = construir_lista_parametros(extra);
+    let lista_parametros = lista_de_parametros(extra, CLAVES_LISTA_PARAMETROS)?;
 
     if credito.aplicaciones.is_empty() {
         return Err(IskandarError::Validation(
@@ -228,12 +233,17 @@ fn mapear_aplicacion(
 ) -> Result<AplicacionCreditoParams> {
     let cargo_id = match &aplicacion.cargo_id {
         Some(id) => entidad_id_a_i32("aplicaciones[].cargo_id", id)?,
-        None => DEFAULT_CARGO_ID as i32,
+        None => DEFAULT_CARGO_ID,
     };
     let folio_cargo = aplicacion
         .folio_cargo
         .clone()
         .unwrap_or_else(|| DEFAULT_FOLIO_CARGO.to_string());
+    if cargo_id == DEFAULT_CARGO_ID && folio_cargo.trim().is_empty() {
+        return Err(IskandarError::Validation(
+            "aplicaciones[] necesita cargo_id o folio_cargo: a qué cargo se abona".into(),
+        ));
+    }
     // Es dinero — misma escala x100 que PrecioUnitario en facturas
     // (ver `dinero_a_dll` en provider.rs), no probada en vivo todavía para
     // Cxc específicamente pero consistente con el resto de la Api.
@@ -245,17 +255,6 @@ fn mapear_aplicacion(
         importe,
         dscto_ppag,
     })
-}
-
-/// Arma los pares (nombre, valor) del objeto `PLHandle` a partir de las
-/// claves de `extra` que Microsip reconoce para `NuevoCreditoCc` — mismo
-/// patrón que `construir_lista_parametros` en provider.rs (Ventas), pero
-/// con las 13 claves propias de Cxc (`CLAVES_LISTA_PARAMETROS` arriba).
-fn construir_lista_parametros(extra: &Extra) -> Vec<(String, String)> {
-    CLAVES_LISTA_PARAMETROS
-        .iter()
-        .filter_map(|clave| extra.get(*clave).map(|v| (clave.to_string(), valor_json_a_texto(v))))
-        .collect()
 }
 
 #[cfg(test)]
@@ -316,4 +315,41 @@ mod tests {
         assert_eq!(p.aplicaciones[0].importe, 1999.0);
     }
 
+    #[test]
+    fn un_abono_tiene_que_decir_a_que_cargo_va() {
+        for sin_cargo in [
+            json!({"importe": 5}),
+            json!({"importe": 5, "folio_cargo": " "}),
+            json!({"importe": 5, "cargo_id": 0}),
+        ] {
+            let m = rechaza(con_aplicacion(sin_cargo, json!({})));
+            assert!(m.contains("cargo_id") && m.contains("folio_cargo"), "{m}");
+        }
+        let por_folio = json!({"importe": 5, "folio_cargo": "A123"});
+        assert!(mapear_nuevo_credito(&con_aplicacion(por_folio, json!({}))).is_ok());
+    }
+
+    /// Con `as i32`, el cobro se aplicaba al cargo 7.
+    #[test]
+    fn un_id_de_mas_de_32_bits_es_error() {
+        const GRANDE: i64 = (1 << 32) + 7;
+        assert!(mapear_nuevo_credito(&credito(GRANDE, json!({}))).is_err());
+        assert!(mapear_nuevo_credito(&credito(7, json!({"CobradorId": GRANDE}))).is_err());
+    }
+
+    #[test]
+    fn una_clave_mal_escrita_en_extra_es_error() {
+        assert!(mapear_nuevo_credito(&credito(7, json!({"FORMA_COBRO_ID": 3}))).is_ok());
+        let e = mapear_nuevo_credito(&credito(7, json!({"FORMA_COBRO": 3})))
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("FORMA_COBRO_ID"), "{e}");
+    }
+
+    /// El manual pide "S" o "N"; `true` llegaba como el texto "true".
+    #[test]
+    fn un_booleano_en_extra_es_error() {
+        let m = rechaza(credito(7, json!({"ES_COBRO_POR_DEPOSITAR": true})));
+        assert!(m.contains("ES_COBRO_POR_DEPOSITAR"), "{m}");
+    }
 }

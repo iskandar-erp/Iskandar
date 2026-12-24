@@ -118,6 +118,7 @@ pub struct IdFiscal {
 /// Dinero y cantidades en `Decimal` — nunca `f64`: estos números
 /// terminan en comprobantes fiscales.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Renglon {
     pub articulo_id: EntidadId,
     pub unidades: Decimal,
@@ -131,3 +132,16 @@ pub struct Renglon {
 
 /// Campos específicos del ERP que no mapean al modelo universal.
 pub type Extra = serde_json::Map<String, serde_json::Value>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ignorarlo dejaría que el ERP pusiera otro precio.
+    #[test]
+    fn un_campo_mal_escrito_se_rechaza() {
+        let renglon = |precio| format!(r#"{{"articulo_id": 1, "unidades": 1, "{precio}": 5}}"#);
+        assert!(serde_json::from_str::<Renglon>(&renglon("precio_unitario")).is_ok());
+        assert!(serde_json::from_str::<Renglon>(&renglon("precio")).is_err());
+    }
+}

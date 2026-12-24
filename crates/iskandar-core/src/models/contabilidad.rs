@@ -15,6 +15,7 @@ pub struct Poliza {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FiltroPolizas {
     pub desde: Option<NaiveDate>,
     pub hasta: Option<NaiveDate>,

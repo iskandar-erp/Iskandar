@@ -101,6 +101,10 @@ completo).
   de tu ERP se reportan como `IskandarError::Provider { code, message }`.
 - **Dinero siempre en `rust_decimal::Decimal`, nunca `f64`** — estos
   números terminan en comprobantes fiscales.
+- **Nada se ignora en silencio**: si tu ERP no puede cumplir algo que
+  recibe (una moneda, una clave de `extra` que no conoce), devuelve
+  `IskandarError::Validation`. Quien llama puede ser un agente, que no
+  nota la diferencia.
 - **IDs**: usa `EntidadId` (entero o string), no asumas el tipo de ID
   de tu ERP en los modelos compartidos.
 - **Logging**: `tracing`, no `println!`.

@@ -5,7 +5,7 @@
 //! los ERPs de la región — CFDI, folio o póliza no se traducen bien.
 //! La infraestructura (ProviderConfig, ProviderRegistry) va en inglés.
 //!
-//! Tres reglas de diseño pensadas en escala continental:
+//! Cuatro reglas de diseño pensadas en escala continental:
 //!
 //! 1. **Dinero siempre en [`rust_decimal::Decimal`]**, nunca `f64`.
 //! 2. **IDs flexibles** ([`EntidadId`]): los ERPs de escritorio usan
@@ -13,6 +13,10 @@
 //! 3. **Campo `extra` en todo documento**: cada ERP tiene campos que no
 //!    mapean al modelo universal (USO_CFDI en México, resolución DIAN en
 //!    Colombia). Van ahí, sin romper el contrato.
+//! 4. **Nada se ignora en silencio**: las entradas (`Nueva*`, `Filtro*`)
+//!    rechazan los campos que no conocen, y un provider que no pueda cumplir
+//!    lo que recibe devuelve un error. Quien llama puede ser un agente, que
+//!    no nota la diferencia.
 
 mod clientes;
 mod common;

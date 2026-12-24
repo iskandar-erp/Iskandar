@@ -15,6 +15,7 @@ pub struct Proveedor {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NuevaOrdenCompra {
     pub proveedor_id: EntidadId,
     pub almacen_id: Option<EntidadId>,
@@ -34,6 +35,7 @@ pub struct OrdenCompra {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NuevaCompra {
     pub proveedor_id: EntidadId,
     pub almacen_id: Option<EntidadId>,

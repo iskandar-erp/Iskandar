@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::common::{EntidadId, Extra, Moneda, Renglon};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NuevaFactura {
     pub cliente_id: EntidadId,
     /// `None` = fecha del día según el ERP.
@@ -34,6 +35,7 @@ pub struct Factura {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NuevoPedido {
     pub cliente_id: EntidadId,
     pub fecha: Option<NaiveDate>,

@@ -18,6 +18,7 @@ pub struct Articulo {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FiltroArticulos {
     pub texto: Option<String>,
     pub limite: Option<u32>,
@@ -25,6 +26,7 @@ pub struct FiltroArticulos {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MovimientoRenglon {
     pub articulo_id: EntidadId,
     pub unidades: Decimal,
@@ -33,6 +35,7 @@ pub struct MovimientoRenglon {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NuevaEntrada {
     pub almacen_id: EntidadId,
     pub fecha: Option<NaiveDate>,
@@ -44,6 +47,7 @@ pub struct NuevaEntrada {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NuevaSalida {
     pub almacen_id: EntidadId,
     /// Para traspasos: almacén que recibe (el ERP genera la entrada

@@ -17,6 +17,7 @@ pub struct Cliente {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NuevoCliente {
     pub nombre: String,
     pub id_fiscal: Option<IdFiscal>,
@@ -27,6 +28,7 @@ pub struct NuevoCliente {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FiltroClientes {
     /// Búsqueda libre sobre nombre / identificador fiscal.
     pub texto: Option<String>,
