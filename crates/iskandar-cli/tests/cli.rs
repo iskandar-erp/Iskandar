@@ -50,3 +50,17 @@ fn init_solo_escribe_la_password_si_se_la_dan() {
     assert_eq!(con["providers"]["microsip"]["password"].as_str(), Some(r#"a"b\c"#));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn los_mensajes_no_duplican_la_palabra_error() {
+    let path = std::env::temp_dir().join(format!("iskandar-err-{}.toml", std::process::id()));
+    // Sección sin los campos requeridos: en Windows el core responde "error
+    // de configuración: ..."; en otras plataformas el provider no existe.
+    std::fs::write(&path, "[providers.microsip]\n").unwrap();
+    let out = iskandar(&["--config", path.to_str().unwrap(), "test", "--provider", "microsip"]);
+    std::fs::remove_file(&path).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr.starts_with("error"), "{stderr}");
+    assert!(!stderr.starts_with("error: error"), "{stderr}");
+}

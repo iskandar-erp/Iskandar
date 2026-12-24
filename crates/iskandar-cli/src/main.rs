@@ -149,7 +149,10 @@ async fn main() -> ExitCode {
     match ejecutar(cli).await {
         Ok(codigo) => codigo,
         Err(e) => {
-            eprintln!("error: {e}");
+            // Varios errores del core ya empiezan con "error de ...".
+            let mensaje = e.to_string();
+            let prefijo = if mensaje.starts_with("error") { "" } else { "error: " };
+            eprintln!("{prefijo}{mensaje}");
             SALIDA_ERROR.into()
         }
     }
