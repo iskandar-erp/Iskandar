@@ -32,12 +32,13 @@ use iskandar_core::{
 };
 
 use chrono::Local;
+use rust_decimal::Decimal;
 
 use crate::dll::{AplicacionCreditoParams, CreditoParams, MicrosipDll, RowReader};
 use crate::models::MicrosipConfig;
 use crate::provider::{
-    dec_to_f64, dinero_a_dll, entidad_id_a_i32, extra_f64, extra_i64, run_blocking,
-    valor_json_a_texto,
+    cobro_a_dll, dinero_a_dll, entidad_id_a_i32, extra_dec, extra_i64, o_automatico,
+    run_blocking, valor_json_a_texto,
 };
 
 pub struct CxcMicrosip {
@@ -72,7 +73,7 @@ const DEFAULT_FOLIO_CARGO: &str = "";
 /// renglones del crédito porque es una preferencia de empresa, no un
 /// dato por-cargo (`AplicacionCargo` del modelo universal no trae este
 /// campo).
-const DEFAULT_DSCTO_PPAG: f64 = -1.0;
+const DEFAULT_DSCTO_PPAG: Decimal = Decimal::NEGATIVE_ONE;
 
 /// Claves de `extra` que, si están presentes, forman el objeto `PLHandle`
 /// de `NuevoCreditoCc` (Refer.md, sección "Parámetros de la lista",
@@ -81,6 +82,10 @@ const DEFAULT_DSCTO_PPAG: f64 = -1.0;
 /// obligatoriedades documentadas son condicionales a concepto tipo "Pago"
 /// o forma de cobro bancarizada, fuera del caso mínimo v1 salvo que el
 /// llamador las pase explícitamente vía `extra`.
+///
+/// SUPUESTO NO VERIFICADO: `IMPORTE_COBRO` va tal cual, en pesos. Los
+/// importes que son `Double` sí se escalan x100, y no se sabe si este, que
+/// va como texto, también lo espera: probarlo antes de usarlo.
 const CLAVES_LISTA_PARAMETROS: &[&str] = &[
     "ES_COBRO_POR_DEPOSITAR",
     "FORMA_COBRO_ID",
@@ -181,15 +186,13 @@ fn mapear_nuevo_credito(credito: &NuevoCredito) -> Result<CreditoParams> {
     let extra = &credito.extra;
     let cobrador_id = extra_i64(extra, "CobradorId", DEFAULT_COBRADOR_ID)? as i32;
     // Es dinero ("Importe de descuento por pronto pago", Refer.md L574),
-    // misma escala x100 que el resto de los montos — pero -1.0 (default,
-    // "automático") y 0.0 (override con CFDI de cobros activo) son
-    // sentinelas, no montos, y no deben escalarse.
-    let dscto_ppag_raw = extra_f64(extra, "DsctoPpag", DEFAULT_DSCTO_PPAG)?;
-    let dscto_ppag_default = if dscto_ppag_raw == DEFAULT_DSCTO_PPAG || dscto_ppag_raw == 0.0 {
-        dscto_ppag_raw
-    } else {
-        dinero_a_dll(dscto_ppag_raw)
-    };
+    // misma escala x100 que el resto de los montos — pero -1.0 (default) es
+    // el sentinela "automático" y no debe escalarse.
+    let dscto_ppag_default = o_automatico(
+        "DsctoPpag",
+        extra_dec(extra, "DsctoPpag", DEFAULT_DSCTO_PPAG)?,
+        dinero_a_dll,
+    )?;
 
     let lista_parametros = construir_lista_parametros(extra);
 
@@ -234,7 +237,7 @@ fn mapear_aplicacion(
     // Es dinero — misma escala x100 que PrecioUnitario en facturas
     // (ver `dinero_a_dll` en provider.rs), no probada en vivo todavía para
     // Cxc específicamente pero consistente con el resto de la Api.
-    let importe = dinero_a_dll(dec_to_f64("aplicaciones[].importe", aplicacion.importe)?);
+    let importe = cobro_a_dll("aplicaciones[].importe", aplicacion.importe)?;
 
     Ok(AplicacionCreditoParams {
         cargo_id,
@@ -253,4 +256,64 @@ fn construir_lista_parametros(extra: &Extra) -> Vec<(String, String)> {
         .iter()
         .filter_map(|clave| extra.get(*clave).map(|v| (clave.to_string(), valor_json_a_texto(v))))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn credito(cargo_id: i64, extra: serde_json::Value) -> NuevoCredito {
+        con_aplicacion(json!({"cargo_id": cargo_id, "importe": "19.99"}), extra)
+    }
+
+    fn con_aplicacion(aplicacion: serde_json::Value, extra: serde_json::Value) -> NuevoCredito {
+        serde_json::from_value(json!({
+            "concepto_id": 0,
+            "cliente_id": 1042,
+            "aplicaciones": [aplicacion],
+            "extra": extra,
+        }))
+        .unwrap()
+    }
+
+    fn rechaza(credito: NuevoCredito) -> String {
+        match mapear_nuevo_credito(&credito) {
+            Err(IskandarError::Validation(m)) => m,
+            otro => panic!("debía rechazarse: {:?}", otro.map(|p| p.cliente_id)),
+        }
+    }
+
+    #[test]
+    fn el_dinero_llega_exacto_a_la_dll() {
+        let montos = |extra| {
+            let p = mapear_nuevo_credito(&credito(7, extra)).unwrap();
+            (p.aplicaciones[0].importe, p.aplicaciones[0].dscto_ppag)
+        };
+        assert_eq!(montos(json!({})), (1999.0, -1.0));
+        assert_eq!(montos(json!({"DsctoPpag": 0})), (1999.0, 0.0));
+        assert_eq!(montos(json!({"DsctoPpag": 1.13})), (1999.0, 113.0));
+    }
+
+    /// -0.01 * 100 = -1.0, que para la DLL es "calcula tú el descuento".
+    #[test]
+    fn un_importe_negativo_no_se_vuelve_el_automatico() {
+        for negativo in ["-0.01", "-5"] {
+            let m = rechaza(credito(7, json!({"DsctoPpag": negativo})));
+            assert!(m.contains("DsctoPpag") && m.contains(negativo), "{m}");
+            let abono = json!({"cargo_id": 7, "importe": negativo});
+            let m = rechaza(con_aplicacion(abono, json!({})));
+            assert!(m.contains("importe") && m.contains(negativo), "{m}");
+        }
+    }
+
+    #[test]
+    fn no_se_abonan_fracciones_de_centavo() {
+        let abono = |importe| con_aplicacion(json!({"cargo_id": 7, "importe": importe}), json!({}));
+        assert!(rechaza(abono("19.999")).contains("importe"));
+        let p = mapear_nuevo_credito(&abono("19.990")).unwrap();
+        assert_eq!(p.aplicaciones[0].importe, 1999.0);
+    }
+
 }

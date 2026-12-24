@@ -6,26 +6,27 @@
 //!
 //! Solo compila la integración real en Windows — la DLL es Win32. En
 //! otras plataformas el crate expone únicamente la configuración, para
-//! que el workspace siga compilando en CI multiplataforma.
+//! que el workspace siga compilando en CI multiplataforma. Las pruebas sí
+//! compilan todo en cualquier plataforma: los mapeos no necesitan la DLL.
 
 pub mod models;
 
 #[cfg(any(windows, test))]
 mod texto;
 
-#[cfg(windows)]
-pub mod dll;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub mod articulos;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub mod clientes;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub mod cxc;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+pub mod dll;
+#[cfg(any(windows, test))]
 pub mod provider;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub mod security;
 
 pub use models::MicrosipConfig;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub use provider::MicrosipProvider;

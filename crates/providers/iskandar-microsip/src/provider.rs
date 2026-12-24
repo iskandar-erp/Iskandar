@@ -276,18 +276,18 @@ const DEFAULT_ALMACEN_ID: i64 = 0;
 /// el resto de los montos (ver `dinero_a_dll`); no se implementa ese caso
 /// condicional porque nunca se ha probado en vivo.
 const DEFAULT_TIPO_DSCTO: &str = "P";
-const DEFAULT_DESCUENTO: f64 = 0.0;
+const DEFAULT_DESCUENTO: Decimal = Decimal::ZERO;
 /// Documentado como opcional (Refer.md L740).
 const DEFAULT_ORDEN_COMPRA: &str = "";
 /// SUPUESTO NO VERIFICADO: la doc no da default; 0.0 es el único valor
 /// que no dispara los errores 13/15 ("artículo de fletes/otros cargos no
 /// está definido en las preferencias de la empresa"). Son montos de
 /// dinero — pasan por `dinero_a_dll` en `mapear_nueva_factura`.
-const DEFAULT_FLETES: f64 = 0.0;
-const DEFAULT_OTROS_CARGOS: f64 = 0.0;
+const DEFAULT_FLETES: Decimal = Decimal::ZERO;
+const DEFAULT_OTROS_CARGOS: Decimal = Decimal::ZERO;
 /// -1 = según las políticas de comisión de vendedores. Documentado
 /// (Refer.md L747-748).
-const DEFAULT_PCTJE_COMIS: f64 = -1.0;
+const DEFAULT_PCTJE_COMIS: Decimal = Decimal::NEGATIVE_ONE;
 /// 0 = condición de pago asociada al cliente. Documentado (Refer.md L761).
 const DEFAULT_COND_PAGO_ID: i64 = 0;
 /// 0 = vendedor asociado al cliente. Documentado (Refer.md L744).
@@ -354,12 +354,22 @@ fn mapear_nueva_factura(factura: &NuevaFactura) -> Result<FacturaParams> {
     let dir_consig_id = extra_i64(extra, "DirConsigId", DEFAULT_DIR_CONSIG_ID)? as i32;
     let almacen_id = extra_i64(extra, "AlmacenId", DEFAULT_ALMACEN_ID)? as i32;
     let tipo_dscto = extra_string(extra, "TipoDscto", DEFAULT_TIPO_DSCTO)?;
-    let descuento = extra_f64(extra, "Descuento", DEFAULT_DESCUENTO)?;
+    let descuento = pctje_a_dll(
+        "Descuento",
+        extra_dec(extra, "Descuento", DEFAULT_DESCUENTO)?,
+    )?;
     let orden_compra = extra_string(extra, "OrdenCompra", DEFAULT_ORDEN_COMPRA)?;
     // Fletes/OtrosCargos son dinero (el default 0.0 no cambia al escalar).
-    let fletes = dinero_a_dll(extra_f64(extra, "Fletes", DEFAULT_FLETES)?);
-    let otros_cargos = dinero_a_dll(extra_f64(extra, "OtrosCargos", DEFAULT_OTROS_CARGOS)?);
-    let pctje_comis = extra_f64(extra, "PctjeComis", DEFAULT_PCTJE_COMIS)?;
+    let fletes = dinero_a_dll("Fletes", extra_dec(extra, "Fletes", DEFAULT_FLETES)?)?;
+    let otros_cargos = dinero_a_dll(
+        "OtrosCargos",
+        extra_dec(extra, "OtrosCargos", DEFAULT_OTROS_CARGOS)?,
+    )?;
+    let pctje_comis = o_automatico(
+        "PctjeComis",
+        extra_dec(extra, "PctjeComis", DEFAULT_PCTJE_COMIS)?,
+        pctje_a_dll,
+    )?;
     let cond_pago_id = extra_i64(extra, "CondPagoId", DEFAULT_COND_PAGO_ID)? as i32;
     let vendedor_id = extra_i64(extra, "VendedorId", DEFAULT_VENDEDOR_ID)? as i32;
     let impto_sustituido_id =
@@ -432,16 +442,19 @@ fn mapear_nueva_factura(factura: &NuevaFactura) -> Result<FacturaParams> {
 
 fn mapear_renglon(renglon: &Renglon) -> Result<RenglonParams> {
     let articulo_id = entidad_id_a_i32("articulo_id", &renglon.articulo_id)?;
+    if renglon.unidades <= Decimal::ZERO {
+        return Err(IskandarError::Validation(format!(
+            "unidades debe ser mayor que 0, se recibió: {}",
+            renglon.unidades
+        )));
+    }
     let unidades = dec_to_f64("unidades", renglon.unidades)?;
     let precio_unitario = match renglon.precio_unitario {
-        // Es dinero, no el sentinela -1.0 documentado (que solo aplica en
-        // la rama `None`) — pasa por `dinero_a_dll`. Ver el comentario
-        // extenso de esa función para la evidencia en vivo.
-        Some(p) => dinero_a_dll(dec_to_f64("precio_unitario", p)?),
+        Some(p) => o_automatico("precio_unitario", p, dinero_a_dll)?,
         None => DEFAULT_PRECIO_UNITARIO,
     };
     let pctje_dscto = match renglon.descuento_pctje {
-        Some(p) => dec_to_f64("descuento_pctje", p)?,
+        Some(p) => o_automatico("descuento_pctje", p, pctje_a_dll)?,
         None => DEFAULT_PCTJE_DSCTO_RENGLON,
     };
     Ok(RenglonParams {
@@ -487,11 +500,59 @@ pub(crate) fn dec_to_f64(campo: &str, valor: Decimal) -> Result<f64> {
 /// al investigar el bug de `total` reportado en la sesión 2026-07-17
 /// (factura de prueba con total `5.80` en vez de `580.00`).
 ///
-/// NO aplica a parámetros que son PORCENTAJES (`PctjeDscto`, `PctjeComis`,
-/// `DsctoPpag`) ni a sus sentinelas documentados (típicamente `-1.0` =
-/// "según políticas de Microsip") — esos se pasan tal cual, sin escalar.
-pub(crate) fn dinero_a_dll(pesos: f64) -> f64 {
-    pesos * 100.0
+/// NO aplica a parámetros que son PORCENTAJES (`PctjeDscto`, `PctjeComis`):
+/// ver [`pctje_a_dll`]. Tampoco a los sentinelas documentados (típicamente
+/// `-1.0` = "según políticas de Microsip"): ver [`o_automatico`].
+///
+/// Se multiplica en `Decimal`: en `f64`, 19.99 * 100 da 1998.9999999999998
+/// y no se sabe si la DLL redondea o trunca.
+pub(crate) fn dinero_a_dll(campo: &str, pesos: Decimal) -> Result<f64> {
+    let escalado = no_negativo(campo, pesos)?
+        .checked_mul(Decimal::ONE_HUNDRED)
+        .ok_or_else(|| {
+            IskandarError::Validation(format!("{campo} es demasiado grande: {pesos}"))
+        })?;
+    dec_to_f64(campo, escalado)
+}
+
+/// Como [`dinero_a_dll`], para lo que se cobra o se abona: una fracción de
+/// centavo no se puede pagar. Los precios sí pueden llevar más decimales.
+pub(crate) fn cobro_a_dll(campo: &str, pesos: Decimal) -> Result<f64> {
+    if pesos.normalize().scale() > 2 {
+        return Err(IskandarError::Validation(format!(
+            "{campo} admite hasta 2 decimales, se recibió: {pesos}"
+        )));
+    }
+    dinero_a_dll(campo, pesos)
+}
+
+/// Un porcentaje va sin escalar.
+fn pctje_a_dll(campo: &str, pctje: Decimal) -> Result<f64> {
+    dec_to_f64(campo, no_negativo(campo, pctje)?)
+}
+
+/// Para los parámetros en los que el manual define -1 como "calcúlalo tú":
+/// ese valor pasa tal cual y cualquier otro, por `convertir`.
+pub(crate) fn o_automatico(
+    campo: &str,
+    valor: Decimal,
+    convertir: fn(&str, Decimal) -> Result<f64>,
+) -> Result<f64> {
+    if valor == Decimal::NEGATIVE_ONE {
+        return Ok(-1.0);
+    }
+    convertir(campo, valor)
+}
+
+/// Un negativo no solo carece de sentido: al escalarlo puede volverse el
+/// sentinela de [`o_automatico`] (-0.01 * 100 = -1.0).
+fn no_negativo(campo: &str, valor: Decimal) -> Result<Decimal> {
+    if valor < Decimal::ZERO {
+        return Err(IskandarError::Validation(format!(
+            "{campo} no puede ser negativo, se recibió: {valor}"
+        )));
+    }
+    Ok(valor)
 }
 
 pub(crate) fn extra_i64(extra: &Extra, clave: &str, default: i64) -> Result<i64> {
@@ -503,12 +564,13 @@ pub(crate) fn extra_i64(extra: &Extra, clave: &str, default: i64) -> Result<i64>
     }
 }
 
-pub(crate) fn extra_f64(extra: &Extra, clave: &str, default: f64) -> Result<f64> {
+/// Un monto o porcentaje de `extra`: número o texto, igual que los del
+/// modelo universal.
+pub(crate) fn extra_dec(extra: &Extra, clave: &str, default: Decimal) -> Result<Decimal> {
     match extra.get(clave) {
         None => Ok(default),
-        Some(v) => v
-            .as_f64()
-            .ok_or_else(|| IskandarError::Validation(format!("extra.{clave} debe ser numérico"))),
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|_| IskandarError::Validation(format!("extra.{clave} debe ser numérico"))),
     }
 }
 
@@ -526,16 +588,8 @@ pub(crate) fn extra_string(extra: &Extra, clave: &str, default: &str) -> Result<
 /// ver el comentario extenso en `mapear_nueva_factura`. Error de
 /// validación explícito si falta, nunca un 0/-1 adivinado.
 fn importe_cobro_requerido(extra: &Extra) -> Result<f64> {
-    match extra.get("ImporteCobro") {
-        Some(v) => {
-            let pesos = v.as_f64().ok_or_else(|| {
-                IskandarError::Validation("extra.ImporteCobro debe ser numérico".into())
-            })?;
-            // -1.0 es el sentinela documentado ("cobra el total"), no un
-            // monto — no debe escalarse. Cualquier otro valor es dinero.
-            Ok(if pesos == -1.0 { pesos } else { dinero_a_dll(pesos) })
-        }
-        None => Err(IskandarError::Validation(
+    if !extra.contains_key("ImporteCobro") {
+        return Err(IskandarError::Validation(
             "extra.ImporteCobro es obligatorio y no tiene default seguro: -1 registra \
              el cobro TOTAL de la factura automáticamente; no existe ningún sentinela \
              documentado para \"sin cobro\" en una factura a crédito válida. \
@@ -543,8 +597,11 @@ fn importe_cobro_requerido(extra: &Extra) -> Result<f64> {
              a cobrar hoy; 0 es un SUPUESTO NO VERIFICADO — no lo asumas sin probarlo \
              contra una base de PRUEBAS)."
                 .into(),
-        )),
+        ));
     }
+    // -1 es el sentinela documentado ("cobra el total"), no un monto.
+    let importe = extra_dec(extra, "ImporteCobro", Decimal::NEGATIVE_ONE)?;
+    o_automatico("ImporteCobro", importe, cobro_a_dll)
 }
 
 /// Arma los pares (nombre, valor) del objeto `PLHandle` a partir de las
@@ -751,4 +808,127 @@ where
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| IskandarError::Connection(format!("tarea bloqueante falló: {e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn extra(v: serde_json::Value) -> Extra {
+        v.as_object().unwrap().clone()
+    }
+
+    fn factura(extra_: serde_json::Value) -> NuevaFactura {
+        NuevaFactura {
+            cliente_id: 1042.into(),
+            renglones: vec![Renglon {
+                articulo_id: 88.into(),
+                unidades: 3.into(),
+                precio_unitario: Some(Decimal::new(1999, 2)),
+                descuento_pctje: None,
+                notas: None,
+            }],
+            fecha: None,
+            folio: None,
+            moneda: None,
+            descripcion: None,
+            extra: extra(extra_),
+        }
+    }
+
+    /// No sabemos si la DLL trunca o redondea: $19.99 debe llegar como 1999,
+    /// no como 1998.9999999999998.
+    #[test]
+    fn el_dinero_llega_exacto_a_la_dll() {
+        let p = mapear_nueva_factura(&factura(json!({
+            "ImporteCobro": 1.13, "Fletes": 19.99, "OtrosCargos": "0.29"
+        })))
+        .unwrap();
+        assert_eq!(p.renglones[0].precio_unitario, 1999.0);
+        assert_eq!(
+            (p.fletes, p.otros_cargos, p.importe_cobro),
+            (1999.0, 29.0, 113.0)
+        );
+
+        let automatico = mapear_nueva_factura(&factura(json!({"ImporteCobro": -1}))).unwrap();
+        assert_eq!(automatico.importe_cobro, -1.0);
+    }
+
+    fn rechaza(f: NuevaFactura) -> String {
+        match mapear_nueva_factura(&f) {
+            Err(IskandarError::Validation(m)) => m,
+            otro => panic!("debía rechazarse: {:?}", otro.map(|p| p.cliente_id)),
+        }
+    }
+
+    fn con_precio(precio: &str) -> NuevaFactura {
+        let mut f = factura(json!({"ImporteCobro": -1}));
+        f.renglones[0].precio_unitario = Some(precio.parse().unwrap());
+        f
+    }
+
+    /// -0.01 * 100 = -1.0, que para la DLL es "cobra el total" o "usa el
+    /// precio de tus políticas".
+    #[test]
+    fn un_importe_negativo_no_se_vuelve_el_automatico() {
+        for negativo in ["-0.01", "-1.01", "-100"] {
+            let m = rechaza(con_precio(negativo));
+            assert!(m.contains("precio_unitario") && m.contains(negativo), "{m}");
+            for clave in ["ImporteCobro", "Fletes", "OtrosCargos"] {
+                let m = rechaza(factura(json!({"ImporteCobro": -1, clave: negativo})));
+                assert!(m.contains(clave) && m.contains(negativo), "{m}");
+            }
+        }
+    }
+
+    #[test]
+    fn menos_uno_solo_es_automatico_donde_lo_dice_el_manual() {
+        let p = mapear_nueva_factura(&con_precio("-1")).unwrap();
+        assert_eq!(p.renglones[0].precio_unitario, -1.0);
+        assert_eq!(p.importe_cobro, -1.0);
+        for clave in ["Fletes", "OtrosCargos", "Descuento"] {
+            let m = rechaza(factura(json!({"ImporteCobro": -1, clave: -1})));
+            assert!(m.contains(clave), "{m}");
+        }
+    }
+
+    #[test]
+    fn un_porcentaje_negativo_es_error() {
+        let con_descuento = |pctje: i64| {
+            let mut f = factura(json!({"ImporteCobro": -1}));
+            f.renglones[0].descuento_pctje = Some(pctje.into());
+            f
+        };
+        let p = mapear_nueva_factura(&con_descuento(-1)).unwrap();
+        assert_eq!(p.renglones[0].pctje_dscto, -1.0);
+        assert!(rechaza(con_descuento(-5)).contains("descuento_pctje"));
+        for clave in ["Descuento", "PctjeComis"] {
+            let m = rechaza(factura(json!({"ImporteCobro": -1, clave: -5})));
+            assert!(m.contains(clave), "{m}");
+        }
+    }
+
+    #[test]
+    fn las_unidades_deben_ser_mayores_que_cero() {
+        for unidades in [0, -3] {
+            let mut f = factura(json!({"ImporteCobro": -1}));
+            f.renglones[0].unidades = unidades.into();
+            assert!(rechaza(f).contains("unidades"), "{unidades}");
+        }
+    }
+
+    /// La regla no alcanza a los precios.
+    #[test]
+    fn no_se_cobran_fracciones_de_centavo() {
+        let m = rechaza(factura(json!({"ImporteCobro": 100.005})));
+        assert!(m.contains("ImporteCobro"), "{m}");
+        let p = mapear_nueva_factura(&factura(json!({"ImporteCobro": "100.500"}))).unwrap();
+        assert_eq!(p.importe_cobro, 10050.0);
+
+        let p = mapear_nueva_factura(&con_precio("0.1234")).unwrap();
+        assert_eq!(p.renglones[0].precio_unitario, 12.34);
+    }
+
 }
