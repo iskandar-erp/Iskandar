@@ -430,7 +430,7 @@ fn datos(frame: &mut Frame, area: Rect, app: &mut App) {
 }
 
 /// Ancho para que los valores de una columna quepan enteros, hasta un cuarto
-/// de la pantalla: a un identificador cortado no se le nota que lo está.
+/// del área: a un identificador cortado no se le nota que lo está.
 fn ancho_completo(
     area: Rect,
     titulo: &str,
@@ -593,8 +593,9 @@ mod tests {
             Respuesta::Auditoria(Ok(reporte(Disposition::Informational).await)),
         );
         a.recibir(0, Respuesta::Clientes("".into(), Ok(clientes)));
-        for ancho in [80, 160] {
-            let p = pantalla(&mut a, ancho, 24);
+        // Sin marco, con el marco en su tamaño mínimo y con espacio de sobra.
+        for (ancho, alto) in [(80, 24), MARCO, (160, 40)] {
+            let p = pantalla(&mut a, ancho, alto);
             for valor in fiscales.into_iter().chain([telefono, id]) {
                 assert!(p.contains(valor), "falta {valor} en:\n{p}");
             }
