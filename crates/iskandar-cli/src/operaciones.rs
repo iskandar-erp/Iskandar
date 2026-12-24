@@ -141,31 +141,43 @@ pub async fn esquema(
     let microsip_config = provider_config.typed::<iskandar_microsip::MicrosipConfig>()?;
     let provider = iskandar_microsip::MicrosipProvider::new(microsip_config)?;
 
+    // El catálogo de Firebird responde vacío, sin error, si la tabla no existe.
+    let existe = |n: usize, tabla: &str| -> Result<(), Box<dyn Error>> {
+        if n == 0 {
+            return Err(format!("la tabla '{}' no existe", tabla.to_uppercase()).into());
+        }
+        Ok(())
+    };
+
     Ok(match consulta {
         ConsultaEsquema::Tablas => Esquema::Tablas { tablas: provider.listar_tablas().await? },
-        ConsultaEsquema::Columnas { tabla } => Esquema::Columnas {
-            columnas: provider
-                .describir_tabla(&tabla)
-                .await?
-                .into_iter()
-                .map(|c| Columna { nombre: c.nombre, tipo: c.tipo })
-                .collect(),
-            tabla: tabla.to_uppercase(),
-        },
+        ConsultaEsquema::Columnas { tabla } => {
+            let campos = provider.describir_tabla(&tabla).await?;
+            existe(campos.len(), &tabla)?;
+            Esquema::Columnas {
+                columnas: campos
+                    .into_iter()
+                    .map(|c| Columna { nombre: c.nombre, tipo: c.tipo })
+                    .collect(),
+                tabla: tabla.to_uppercase(),
+            }
+        }
         ConsultaEsquema::Valores { tabla, campo } => Esquema::Valores {
             valores: provider.valores_distintos(&tabla, &campo).await?,
             tabla: tabla.to_uppercase(),
             campo: campo.to_uppercase(),
         },
-        ConsultaEsquema::Muestra { tabla, limite } => Esquema::Muestra {
-            filas: provider
-                .muestra_tabla(&tabla, limite)
-                .await?
-                .into_iter()
-                .map(Fila)
-                .collect(),
-            tabla: tabla.to_uppercase(),
-        },
+        ConsultaEsquema::Muestra { tabla, limite } => {
+            let filas = provider.muestra_tabla(&tabla, limite).await?;
+            if filas.is_empty() {
+                // Distinguir una tabla vacía de una que no existe.
+                existe(provider.describir_tabla(&tabla).await?.len(), &tabla)?;
+            }
+            Esquema::Muestra {
+                filas: filas.into_iter().map(Fila).collect(),
+                tabla: tabla.to_uppercase(),
+            }
+        }
     })
 }
 
@@ -309,6 +321,15 @@ mod tests {
     }
 
     #[test]
+    fn json_es_ascii_y_conserva_el_contenido() {
+        let original = json!({"nombre": "José Ñuño 😀", "ruta": "C:\\x"});
+        let texto = crate::salida::json_ascii(&original).unwrap();
+        assert!(texto.is_ascii());
+        assert!(texto.contains("Jos\\u00e9"));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&texto).unwrap(), original);
+    }
+
+    #[test]
     fn consulta_segun_flags() {
         let s = |v: &str| Some(v.to_string());
         assert_eq!(ConsultaEsquema::new(None, None, None), ConsultaEsquema::Tablas);
@@ -340,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn columnas_en_json_y_tabla_inexistente_en_texto() {
+    fn columnas_en_json() {
         let esquema = Esquema::Columnas {
             tabla: "T".into(),
             columnas: vec![Columna { nombre: "ID".into(), tipo: "INTEGER".into() }],
@@ -349,7 +370,5 @@ mod tests {
             serde_json::to_value(&esquema).unwrap(),
             json!({"tabla": "T", "columnas": [{"nombre": "ID", "tipo": "INTEGER"}]})
         );
-        let vacia = Esquema::Columnas { tabla: "T".into(), columnas: vec![] };
-        assert!(formatear_esquema(&vacia).contains("no existe"));
     }
 }

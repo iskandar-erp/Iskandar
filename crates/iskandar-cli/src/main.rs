@@ -9,10 +9,12 @@
 //! ## Contrato para scripts y agentes
 //!
 //! - El resultado va a stdout; los logs y los errores, a stderr. Con
-//!   `--json`, stdout trae un único documento JSON, o nada si el comando
-//!   falló antes de tener un resultado.
+//!   `--json`, stdout trae un único documento JSON (en ASCII, con el resto
+//!   escapado como `\uXXXX`), o nada si el comando falló antes de tener un
+//!   resultado.
 //! - Código de salida: 0 = correcto, 1 = error (incluye argumentos
-//!   inválidos y conexión fallida en `test`), 2 = `audit` encontró
+//!   inválidos, conexión fallida en `test` y tabla inexistente en
+//!   `schema`), 2 = `audit` encontró
 //!   hallazgos bloqueantes.
 
 mod config;
@@ -195,7 +197,7 @@ fn imprimir<T: Serialize>(
     texto: fn(&T) -> String,
 ) -> Result<(), Box<dyn Error>> {
     if json {
-        println!("{}", serde_json::to_string_pretty(resultado)?);
+        println!("{}", salida::json_ascii(resultado)?);
     } else {
         print!("{}", texto(resultado));
     }

@@ -6,8 +6,28 @@
 use std::fmt::Write as _;
 
 use iskandar_core::{AuditReport, Finding};
+use serde::Serialize;
 
 use crate::operaciones::{Conexion, Esquema, EstadoConexion};
+
+/// JSON indentado y solo con ASCII. PowerShell decodifica lo que recibe por
+/// pipe con la página de códigos de la consola (p. ej. 850), lo que dañaría
+/// en silencio los acentos de los datos si se escribieran en UTF-8.
+pub fn json_ascii<T: Serialize>(valor: &T) -> serde_json::Result<String> {
+    let json = serde_json::to_string_pretty(valor)?;
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            // Fuera de una cadena JSON nunca hay caracteres no ASCII.
+            for unidad in c.encode_utf16(&mut [0; 2]) {
+                let _ = write!(out, "\\u{unidad:04x}");
+            }
+        }
+    }
+    Ok(out)
+}
 
 pub fn formatear_conexion(estado: &EstadoConexion) -> String {
     let conexion = match &estado.conexion {
@@ -48,9 +68,6 @@ pub fn formatear_esquema(esquema: &Esquema) -> String {
                 }
                 let _ = writeln!(out);
             }
-        }
-        Esquema::Columnas { tabla, columnas } if columnas.is_empty() => {
-            let _ = writeln!(out, "La tabla '{tabla}' no existe o no tiene columnas.");
         }
         Esquema::Columnas { tabla, columnas } => {
             let _ = writeln!(out, "Tabla: {tabla}\n");
