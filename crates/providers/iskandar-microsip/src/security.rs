@@ -145,8 +145,9 @@ fn finding_factory_creds_active(db_path: &str) -> Finding {
                  contraseña de SYSDBA a los primeros 8 caracteres, así que los primeros \
                  8 caracteres por sí solos deben ser suficientemente fuertes."
                     .into(),
-                "Actualizar `[providers.microsip].password` en la configuración de \
-                 Iskandar con la nueva contraseña."
+                "Actualizar la contraseña que usa Iskandar: la variable de entorno \
+                 ISKANDAR_MICROSIP_PASSWORD si está definida (tiene prioridad) o \
+                 `[providers.microsip].password` en la configuración."
                     .into(),
                 "Volver a correr `iskandar audit --provider microsip` y confirmar que \
                  este hallazgo desaparece."
@@ -180,7 +181,7 @@ fn finding_factory_creds_config() -> Finding {
                  los permisos que necesita."
                     .into(),
                 "Actualizar `[providers.microsip].usuario`/`password` en la configuración \
-                 de Iskandar."
+                 de Iskandar (o ISKANDAR_MICROSIP_PASSWORD, que tiene prioridad)."
                     .into(),
             ],
             reverify: Reverify::ReRunCheck,

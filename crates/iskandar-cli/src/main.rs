@@ -68,11 +68,12 @@ enum Command {
         dll_path: Option<String>,
         #[arg(long, default_value = "SYSDBA")]
         usuario: String,
-        /// Password de la base de datos. Requerido: `init` ya no genera un
-        /// default inseguro (antes escribía la contraseña SYSDBA/masterkey
-        /// documentada de Firebird).
+        /// Password de la base de datos; se escribe en el archivo generado.
+        /// Si se omite, hay que darla por la variable de entorno
+        /// ISKANDAR_MICROSIP_PASSWORD (recomendado: no queda en disco ni en
+        /// el historial de la terminal) o agregarla al archivo.
         #[arg(long)]
-        password: String,
+        password: Option<String>,
     },
     /// Levanta el servidor HTTP con los providers configurados.
     Serve {
@@ -158,7 +159,7 @@ async fn ejecutar(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
     let config = &cli.config;
     match cli.command {
         Command::Init { provider, dll_path, usuario, password } => {
-            init(config, &provider, dll_path.as_deref(), &usuario, &password)?;
+            init(config, &provider, dll_path.as_deref(), &usuario, password.as_deref())?;
         }
         Command::Serve { port } => serve(config, port).await?,
         Command::Test { provider, json } => {
@@ -220,7 +221,7 @@ fn init(
     provider: &str,
     dll_path: Option<&str>,
     usuario: &str,
-    password: &str,
+    password: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
     if path.exists() {
         return Err(format!(
@@ -231,7 +232,11 @@ fn init(
     }
     let dll = dll_path.unwrap_or(r"C:\Microsip\ApiMicrosip.dll");
     let usuario = toml_escape(usuario);
-    let password = toml_escape(password);
+    let password = match password {
+        Some(p) => format!("password = \"{}\"", toml_escape(p)),
+        // Sin default inseguro: sin contraseña, el provider no arranca.
+        None => "# password = \"...\"".to_string(),
+    };
     let contents = format!(
         r#"# Configuración de Iskandar — generada por `iskandar init`
 [server]
@@ -245,7 +250,9 @@ port = 8080
 dll_path = '{dll}'
 db_path = 'C:\Microsip datos\EMPRESA.FDB'
 usuario = "{usuario}"
-password = "{password}"
+# Contraseña de la base: aquí o por la variable de entorno
+# ISKANDAR_MICROSIP_PASSWORD (tiene prioridad y no la deja en disco).
+{password}
 existencias_negativas = true
 validar_precio_minimo = false
 "#

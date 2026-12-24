@@ -44,7 +44,8 @@ pub struct MicrosipProvider {
 }
 
 impl MicrosipProvider {
-    pub fn new(config: MicrosipConfig) -> Result<Self> {
+    pub fn new(mut config: MicrosipConfig) -> Result<Self> {
+        config.aplicar_password_de_entorno()?;
         let dll = Arc::new(MicrosipDll::load(&config.dll_path)?);
         let clientes = ClientesMicrosip { dll: dll.clone(), config: config.clone() };
         let facturas = FacturasMicrosip { dll: dll.clone(), config: config.clone() };
