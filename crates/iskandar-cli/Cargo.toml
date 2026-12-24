@@ -17,12 +17,13 @@ iskandar-api.workspace = true
 iskandar-microsip.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+chrono.workspace = true
 clap.workspace = true
 ratatui.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 toml.workspace = true
 tower.workspace = true
 tracing.workspace = true

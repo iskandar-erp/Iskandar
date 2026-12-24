@@ -1,7 +1,7 @@
 //! Interfaz de terminal, solo lectura.
 //!
 //! - [`app`]: estado y teclas, sin entrada/salida.
-//! - [`dibujo`]: pinta el estado, con el arte de [`arte`].
+//! - [`dibujo`]: pinta el estado, con la portada en [`inicio`].
 //! - Aquí: el ciclo que une teclado, consultas y pantalla. Las consultas
 //!   corren aparte y su respuesta llega por un canal, así que una consulta
 //!   lenta nunca congela la interfaz.
@@ -9,8 +9,10 @@
 mod app;
 mod arte;
 mod dibujo;
+mod inicio;
 
 use std::error::Error;
+use std::time::Duration;
 
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use tokio::sync::mpsc;
@@ -59,6 +61,8 @@ async fn ciclo(
         }
     });
 
+    // Mantiene al día el reloj de la cabecera.
+    let mut segundo = tokio::time::interval(Duration::from_secs(1));
     loop {
         for peticion in app.pendientes() {
             let (api, tx) = (api.clone(), tx.clone());
@@ -71,7 +75,11 @@ async fn ciclo(
         }
         terminal.draw(|frame| dibujo::dibujar(frame, &mut app))?;
 
-        match rx.recv().await {
+        let mensaje = tokio::select! {
+            m = rx.recv() => m,
+            _ = segundo.tick() => continue,
+        };
+        match mensaje {
             Some(Mensaje::Terminal(evento)) => {
                 // Windows reporta también la tecla al soltarla.
                 if let Event::Key(tecla) = evento? {
