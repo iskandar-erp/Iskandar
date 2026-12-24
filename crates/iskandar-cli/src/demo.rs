@@ -66,12 +66,13 @@ fn filtrar<T>(
     todos: impl Iterator<Item = T>,
     nombre: impl Fn(&T) -> &str,
     texto: Option<String>,
-    limite: Option<u32>,
+    (limite, saltar): (u32, u64),
 ) -> Vec<T> {
     let texto = texto.unwrap_or_default().to_lowercase();
     todos
         .filter(|x| nombre(x).to_lowercase().contains(&texto))
-        .take(limite.unwrap_or(500) as usize)
+        .skip(usize::try_from(saltar).unwrap_or(usize::MAX))
+        .take(limite as usize)
         .collect()
 }
 
@@ -87,7 +88,8 @@ impl ClientesModule for Demo {
             moneda: Some(Moneda::MXN),
             extra: Default::default(),
         });
-        Ok(filtrar(todos, |c| &c.nombre, filtro.texto, filtro.limite))
+        let ventana = ventana(filtro.limite, filtro.pagina)?;
+        Ok(filtrar(todos, |c| &c.nombre, filtro.texto, ventana))
     }
 
     async fn obtener(&self, id: &EntidadId) -> Result<Cliente> {
@@ -114,7 +116,8 @@ impl InventarioModule for Demo {
             existencia: None,
             extra: Default::default(),
         });
-        Ok(filtrar(todos, |a| &a.nombre, filtro.texto, filtro.limite))
+        let ventana = ventana(filtro.limite, filtro.pagina)?;
+        Ok(filtrar(todos, |a| &a.nombre, filtro.texto, ventana))
     }
 
     async fn entrada(&self, _entrada: NuevaEntrada) -> Result<DocumentoInventario> {

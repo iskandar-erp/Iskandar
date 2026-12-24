@@ -33,5 +33,6 @@ pub struct FiltroClientes {
     /// Búsqueda libre sobre nombre / identificador fiscal.
     pub texto: Option<String>,
     pub limite: Option<u32>,
+    /// A partir de 1; `None` = la primera.
     pub pagina: Option<u32>,
 }

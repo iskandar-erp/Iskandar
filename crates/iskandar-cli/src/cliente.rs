@@ -110,13 +110,31 @@ impl ClienteApi {
         self.get(format!("/api/{}/esquema/{}", codificar(provider), codificar(tabla))).await
     }
 
-    pub async fn clientes(&self, p: &str, texto: &str, limite: u32) -> Resultado<Vec<Cliente>> {
-        self.get(format!("/api/{}/clientes?{}", codificar(p), filtro(texto, limite))).await
+    pub async fn clientes(
+        &self,
+        provider: &str,
+        texto: &str,
+        limite: u32,
+        pagina: u32,
+    ) -> Resultado<Vec<Cliente>> {
+        let filtro = filtro(texto, limite, pagina);
+        self.get(format!("/api/{}/clientes?{filtro}", codificar(provider)))
+            .await
     }
 
-    pub async fn articulos(&self, p: &str, texto: &str, limite: u32) -> Resultado<Vec<Articulo>> {
-        self.get(format!("/api/{}/inventario/articulos?{}", codificar(p), filtro(texto, limite)))
-            .await
+    pub async fn articulos(
+        &self,
+        provider: &str,
+        texto: &str,
+        limite: u32,
+        pagina: u32,
+    ) -> Resultado<Vec<Articulo>> {
+        let filtro = filtro(texto, limite, pagina);
+        self.get(format!(
+            "/api/{}/inventario/articulos?{filtro}",
+            codificar(provider)
+        ))
+        .await
     }
 
     async fn get<T: DeserializeOwned>(&self, ruta: String) -> Resultado<T> {
@@ -171,10 +189,11 @@ fn interpretar<T: DeserializeOwned>(status: u16, cuerpo: &str) -> Resultado<T> {
     })
 }
 
-fn filtro(texto: &str, limite: u32) -> String {
+fn filtro(texto: &str, limite: u32, pagina: u32) -> String {
+    let ventana = format!("limite={limite}&pagina={pagina}");
     match texto.trim() {
-        "" => format!("limite={limite}"),
-        t => format!("limite={limite}&texto={}", codificar(t)),
+        "" => ventana,
+        t => format!("{ventana}&texto={}", codificar(t)),
     }
 }
 
@@ -228,10 +247,14 @@ mod tests {
         assert!(!api.columnas("demo", "clientes").await.unwrap().is_empty());
         let e = api.columnas("demo", "NO/EXISTE ñ").await.unwrap_err();
         assert!(e.contains("NO/EXISTE"), "{e}");
-        let todos = api.clientes("demo", "", 50).await.unwrap().len();
-        let ferreteros = api.clientes("demo", "ferretería", 50).await.unwrap().len();
+        let todos = api.clientes("demo", "", 50, 1).await.unwrap().len();
+        let ferreteros = api
+            .clientes("demo", "ferretería", 50, 1)
+            .await
+            .unwrap()
+            .len();
         assert!(ferreteros > 0 && ferreteros < todos);
-        assert_eq!(api.articulos("demo", "", 1).await.unwrap().len(), 1);
+        assert_eq!(api.articulos("demo", "", 1, 1).await.unwrap().len(), 1);
         assert!(api.conexion("otro").await.unwrap_err().contains("otro"));
     }
 
@@ -239,6 +262,26 @@ mod tests {
     async fn mismas_respuestas_por_http_y_en_proceso() {
         recorrer(ClienteApi::en_proceso(router("t"), "t".into())).await;
         recorrer(ClienteApi::http(&(servidor("t").await + "/"), "t".into()).unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn las_paginas_no_repiten_ni_omiten() {
+        let api = ClienteApi::en_proceso(router("t"), "t".into());
+        let mut ids = Vec::new();
+        for pagina in 1..10 {
+            let clientes = api.clientes("demo", "", 2, pagina).await.unwrap();
+            if clientes.is_empty() {
+                break;
+            }
+            ids.extend(clientes.into_iter().filter_map(|c| c.id.como_i64()));
+        }
+        assert_eq!(ids, [1, 2, 3, 4, 5]);
+        assert_eq!(api.articulos("demo", "", 3, 2).await.unwrap().len(), 1);
+        assert!(api
+            .clientes("demo", "", 2, 0)
+            .await
+            .unwrap_err()
+            .contains("pagina"));
     }
 
     /// `?pagin=2` devolvía la primera página, como si hubiera funcionado.

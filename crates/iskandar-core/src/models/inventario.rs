@@ -22,6 +22,7 @@ pub struct Articulo {
 pub struct FiltroArticulos {
     pub texto: Option<String>,
     pub limite: Option<u32>,
+    /// A partir de 1; `None` = la primera.
     pub pagina: Option<u32>,
 }
 

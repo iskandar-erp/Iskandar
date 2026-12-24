@@ -5,6 +5,8 @@ use std::fmt;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use crate::error::{IskandarError, Result};
+
 /// Identificador universal de entidades.
 ///
 /// Los ERPs de escritorio (Microsip, Aspel, CONTPAQi) usan enteros de
@@ -130,12 +132,33 @@ pub struct Renglon {
     pub notas: Option<String>,
 }
 
+/// Traduce `limite` y `pagina` de un filtro a cuántos resultados traer y
+/// cuántos saltar. Las páginas empiezan en 1.
+pub fn ventana(limite: Option<u32>, pagina: Option<u32>) -> Result<(u32, u64)> {
+    let limite = limite.unwrap_or(500);
+    match pagina.unwrap_or(1) {
+        0 => Err(IskandarError::Validation("pagina empieza en 1".into())),
+        n => Ok((limite, u64::from(limite) * u64::from(n - 1))),
+    }
+}
+
 /// Campos específicos del ERP que no mapean al modelo universal.
 pub type Extra = serde_json::Map<String, serde_json::Value>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ventana_segun_limite_y_pagina() {
+        assert_eq!(ventana(None, None).unwrap(), (500, 0));
+        assert_eq!(ventana(Some(20), Some(3)).unwrap(), (20, 40));
+        assert_eq!(
+            ventana(Some(u32::MAX), Some(u32::MAX)).unwrap().1,
+            18446744060824649730
+        );
+        assert!(ventana(None, Some(0)).is_err());
+    }
 
     /// Ignorarlo dejaría que el ERP pusiera otro precio.
     #[test]

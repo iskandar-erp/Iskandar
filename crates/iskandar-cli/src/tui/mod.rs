@@ -99,11 +99,11 @@ async fn consultar(api: &ClienteApi, provider: &str, peticion: Peticion) -> Resp
             Respuesta::Columnas(t, r)
         }
         Peticion::Clientes(f) => {
-            let r = api.clientes(provider, &f, LIMITE).await;
+            let r = api.clientes(provider, &f, LIMITE, 1).await;
             Respuesta::Clientes(f, r)
         }
         Peticion::Articulos(f) => {
-            let r = api.articulos(provider, &f, LIMITE).await;
+            let r = api.articulos(provider, &f, LIMITE, 1).await;
             Respuesta::Articulos(f, r)
         }
     }

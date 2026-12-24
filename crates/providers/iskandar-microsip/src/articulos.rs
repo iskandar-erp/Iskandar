@@ -31,7 +31,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use iskandar_core::{
-    models::{Articulo, EntidadId, FiltroArticulos, NuevaEntrada, NuevaSalida, DocumentoInventario},
+    models::{
+        ventana, Articulo, DocumentoInventario, EntidadId, FiltroArticulos, NuevaEntrada,
+        NuevaSalida,
+    },
     IskandarError, InventarioModule, Result,
 };
 
@@ -74,8 +77,9 @@ impl InventarioModule for ArticulosMicrosip {
         let dll = self.dll.clone();
         let config = self.config.clone();
 
-        let limite = filtro.limite.unwrap_or(500);
-        // `limite` es u32 de Rust — no es entrada del usuario, seguro interpolarlo.
+        let (limite, saltar) = ventana(filtro.limite, filtro.pagina)?;
+        // Ambos son enteros de Rust, seguro interpolarlos. El id desempata
+        // los nombres repetidos: sin él, dos páginas podrían traer al mismo.
         //
         // LEFT JOIN a PRECIOS_ARTICULOS filtrado (en el ON, no en el WHERE,
         // mismo patrón que ES_DIR_PPAL en clientes.rs) a la lista de precios
@@ -90,21 +94,21 @@ impl InventarioModule for ArticulosMicrosip {
         let (sql, owned_params) = match &filtro.texto {
             None => (
                 format!(
-                    "SELECT FIRST {limite} a.ARTICULO_ID, a.NOMBRE, pa.PRECIO \
+                    "SELECT FIRST {limite} SKIP {saltar} a.ARTICULO_ID, a.NOMBRE, pa.PRECIO \
                      FROM ARTICULOS a \
                      {JOIN_PRECIO} \
                      WHERE a.ESTATUS = 'A' \
-                     ORDER BY a.NOMBRE"
+                     ORDER BY a.NOMBRE, a.ARTICULO_ID"
                 ),
                 vec![],
             ),
             Some(texto) => (
                 format!(
-                    "SELECT FIRST {limite} a.ARTICULO_ID, a.NOMBRE, pa.PRECIO \
+                    "SELECT FIRST {limite} SKIP {saltar} a.ARTICULO_ID, a.NOMBRE, pa.PRECIO \
                      FROM ARTICULOS a \
                      {JOIN_PRECIO} \
                      WHERE a.ESTATUS = 'A' AND UPPER(a.NOMBRE) CONTAINING UPPER(:texto) \
-                     ORDER BY a.NOMBRE"
+                     ORDER BY a.NOMBRE, a.ARTICULO_ID"
                 ),
                 // El valor se pasa como parámetro enlazado — nunca interpolado.
                 vec![("texto".to_string(), texto.clone())],

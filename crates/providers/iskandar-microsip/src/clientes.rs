@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use iskandar_core::{
-    models::{Cliente, EntidadId, FiltroClientes, IdFiscal, NuevoCliente, Pais},
+    models::{ventana, Cliente, EntidadId, FiltroClientes, IdFiscal, NuevoCliente, Pais},
     ClientesModule, IskandarError, Result,
 };
 
@@ -42,30 +42,31 @@ impl ClientesModule for ClientesMicrosip {
         let dll = self.dll.clone();
         let config = self.config.clone();
 
-        let limite = filtro.limite.unwrap_or(500);
-        // `limite` es u32 de Rust — no es entrada del usuario, seguro interpolarlo.
+        let (limite, saltar) = ventana(filtro.limite, filtro.pagina)?;
+        // Ambos son enteros de Rust, seguro interpolarlos. El id desempata
+        // los nombres repetidos: sin él, dos páginas podrían traer al mismo.
         let (sql, owned_params) = match &filtro.texto {
             None => (
                 format!(
-                    "SELECT FIRST {limite} \
+                    "SELECT FIRST {limite} SKIP {saltar} \
                          c.CLIENTE_ID, c.NOMBRE, d.RFC_CURP, d.TELEFONO1, d.EMAIL \
                      FROM CLIENTES c \
                      LEFT JOIN DIRS_CLIENTES d \
                          ON d.CLIENTE_ID = c.CLIENTE_ID AND d.ES_DIR_PPAL = 'S' \
-                     ORDER BY c.NOMBRE"
+                     ORDER BY c.NOMBRE, c.CLIENTE_ID"
                 ),
                 vec![],
             ),
             Some(texto) => (
                 format!(
-                    "SELECT FIRST {limite} \
+                    "SELECT FIRST {limite} SKIP {saltar} \
                          c.CLIENTE_ID, c.NOMBRE, d.RFC_CURP, d.TELEFONO1, d.EMAIL \
                      FROM CLIENTES c \
                      LEFT JOIN DIRS_CLIENTES d \
                          ON d.CLIENTE_ID = c.CLIENTE_ID AND d.ES_DIR_PPAL = 'S' \
                      WHERE UPPER(c.NOMBRE) CONTAINING UPPER(:texto) \
                         OR d.RFC_CURP CONTAINING :texto \
-                     ORDER BY c.NOMBRE"
+                     ORDER BY c.NOMBRE, c.CLIENTE_ID"
                 ),
                 // El valor se pasa como parámetro enlazado — nunca interpolado.
                 vec![("texto".to_string(), texto.clone())],
