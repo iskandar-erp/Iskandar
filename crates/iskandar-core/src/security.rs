@@ -29,7 +29,7 @@
 //! en cada request: corre bajo demanda (`iskandar audit` y la ruta
 //! `auditoria` de la API) y, si nadie lo ha pedido, antes del primer acceso a
 //! los datos de un provider. Esa regla la aplica `iskandar-api`, así que
-//! vale para todo el que pase por ahí: HTTP y TUI. `serve` es más
+//! vale para todo el que pase por ahí: HTTP, TUI y MCP. `serve` es más
 //! estricto: si `gate()` de CUALQUIER provider configurado da `Blocked`, el
 //! proceso completo se rehúsa a arrancar.
 //!

@@ -76,7 +76,7 @@ iskandar/
 └── crates/
     ├── iskandar-core/              # Trait ERPProvider + ERPClient + modelos universales
     ├── iskandar-api/               # Rutas axum (capa HTTP opcional)
-    ├── iskandar-cli/               # Binario `iskandar` (tui / serve / test / audit / schema)
+    ├── iskandar-cli/               # Binario `iskandar` (tui / mcp / serve / test / audit / schema)
     └── providers/
         └── iskandar-microsip/      # Wrapper libloading sobre ApiMicrosip.dll
 ```
@@ -97,6 +97,7 @@ iskandar test --provider microsip --json   # sin interfaz: scripts y agentes
 iskandar audit --provider microsip --json
 iskandar schema --provider microsip --tabla CLIENTES --json
 iskandar serve                             # API REST
+iskandar mcp                               # servidor MCP para agentes de IA, solo lectura
 ```
 
 Códigos de salida: `0` correcto, `1` error, `2` la auditoría encontró hallazgos bloqueantes.
@@ -120,9 +121,25 @@ read -rs ISKANDAR_API_TOKEN && export ISKANDAR_API_TOKEN
 iskandar tui --url http://127.0.0.1:8080
 ```
 
-`--url` también funciona con `test`, `audit` y `schema` (excepto `--valores` y `--muestra`), y puede darse en `ISKANDAR_URL`. Iskandar no cifra el tráfico: sin túnel ni VPN, el token y los datos del ERP son visibles en la red. Por eso `serve` solo escucha en `127.0.0.1`; para abrirlo a la red hay que pedirlo con `--host 0.0.0.0`.
+`--url` también funciona con `mcp`, `test`, `audit` y `schema` (excepto `--valores` y `--muestra`), y puede darse en `ISKANDAR_URL`. Iskandar no cifra el tráfico: sin túnel ni VPN, el token y los datos del ERP son visibles en la red. Por eso `serve` solo escucha en `127.0.0.1`; para abrirlo a la red hay que pedirlo con `--host 0.0.0.0`.
 
 Para no dejar secretos en Windows, `serve --secretos-stdin` los recibe por la entrada estándar: líneas `ISKANDAR_API_TOKEN=...` e `ISKANDAR_MICROSIP_PASSWORD=...` y una línea vacía al final. El servidor termina cuando esa entrada se cierra.
+
+### Agentes de IA
+
+`iskandar mcp` es un servidor [MCP](https://modelcontextprotocol.io): un agente puede ver el estado de la conexión, la auditoría y el esquema, y buscar clientes y artículos. No puede escribir ni ejecutar SQL. En Claude Code:
+
+```bash
+claude mcp add iskandar -- iskandar mcp --demo                            # datos de ejemplo
+claude mcp add iskandar -- iskandar --config /ruta/iskandar.toml mcp      # junto al ERP
+claude mcp add iskandar -- iskandar --url http://127.0.0.1:8080 mcp       # desde otro equipo
+```
+
+La ruta de la configuración debe ser completa: el agente arranca Iskandar desde otra carpeta. Los secretos se toman del entorno en el que abres el agente (`ISKANDAR_API_TOKEN` con `--url`, `ISKANDAR_MICROSIP_PASSWORD` sin él).
+
+Lo que ve el agente llega al proveedor del modelo. Por eso el identificador fiscal, el correo y el teléfono de los clientes se omiten, salvo que agregues `--datos-personales`. Aun sin esa opción, el agente puede buscar por identificador fiscal, completo o en parte, y así confirmar o deducir el de un cliente.
+
+También se omite la ruta de la base. Si la auditoría encuentra hallazgos bloqueantes, no se entregan datos.
 
 ---
 

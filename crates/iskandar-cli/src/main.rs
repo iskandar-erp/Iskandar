@@ -5,6 +5,7 @@
 //! iskandar serve --port 8080
 //! iskandar test --provider microsip --json
 //! iskandar tui --url http://127.0.0.1:8080
+//! iskandar mcp --demo
 //! ```
 //!
 //! ## Contrato para scripts y agentes
@@ -17,10 +18,12 @@
 //!   inválidos, conexión fallida en `test` y tabla inexistente en
 //!   `schema`), 2 = `audit` encontró
 //!   hallazgos bloqueantes.
+//! - `mcp` usa stdout para el protocolo: ahí no va nada más.
 
 mod cliente;
 mod config;
 mod demo;
+mod mcp;
 mod operaciones;
 mod salida;
 mod secretos;
@@ -65,8 +68,8 @@ struct Cli {
     config: PathBuf,
 
     /// Usa un Iskandar remoto (`iskandar serve`) en vez de la configuración
-    /// local, p. ej. http://127.0.0.1:8080. Aplica a tui, test, audit y
-    /// schema. El token se toma de ISKANDAR_API_TOKEN.
+    /// local, p. ej. http://127.0.0.1:8080. Aplica a tui, mcp, test, audit
+    /// y schema. El token se toma de ISKANDAR_API_TOKEN.
     #[arg(long, global = true, env = "ISKANDAR_URL")]
     url: Option<String>,
 
@@ -118,6 +121,21 @@ enum Command {
         /// Usa datos de ejemplo, sin configuración ni ERP.
         #[arg(long, conflicts_with = "url")]
         demo: bool,
+    },
+    /// Servidor MCP para agentes de IA (solo lectura).
+    ///
+    /// Habla por stdin y stdout: lo arranca el agente, no una persona. En
+    /// Claude Code: claude mcp add iskandar -- iskandar mcp --demo
+    Mcp {
+        /// Usa datos de ejemplo, sin configuración ni ERP.
+        #[arg(long, conflicts_with = "url")]
+        demo: bool,
+        /// Incluye el identificador fiscal, el correo y el teléfono de los
+        /// clientes. Se omiten porque lo que ve el agente llega al proveedor
+        /// del modelo. Aun sin esto puede buscar por identificador fiscal, y
+        /// así confirmar o deducir el de un cliente.
+        #[arg(long)]
+        datos_personales: bool,
     },
     /// Prueba la conexión de un provider configurado.
     Test {
@@ -237,6 +255,27 @@ async fn ejecutar(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             tui::ejecutar(api, provider, vista, avisos).await?;
             // Sin esto, el runtime esperaría a que termine cualquier consulta
             // en curso (hasta un minuto) antes de devolver la terminal.
+            std::process::exit(0);
+        }
+        Command::Mcp {
+            demo,
+            datos_personales,
+        } => {
+            let (api, avisos) = match remoto {
+                Some(api) => (api, Vec::new()),
+                None => api_local(config, demo)?,
+            };
+            for aviso in &avisos {
+                tracing::warn!("{aviso}");
+            }
+            if std::io::stdin().is_terminal() {
+                eprintln!(
+                    "aviso: esto espera a un agente por stdin, no a una persona (Ctrl+C para \
+                     salir). Ver \"Agentes de IA\" en el README."
+                );
+            }
+            mcp::ejecutar(api, avisos, datos_personales).await?;
+            // Igual que en la TUI: no esperar a una consulta en curso.
             std::process::exit(0);
         }
         Command::Test { provider, json } => {
