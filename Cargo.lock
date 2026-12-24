@@ -555,6 +555,7 @@ dependencies = [
 name = "iskandar-cli"
 version = "0.2.0-alpha"
 dependencies = [
+ "async-trait",
  "axum",
  "clap",
  "iskandar-api",
