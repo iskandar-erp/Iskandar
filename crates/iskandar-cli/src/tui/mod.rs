@@ -1,12 +1,13 @@
 //! Interfaz de terminal, solo lectura.
 //!
 //! - [`app`]: estado y teclas, sin entrada/salida.
-//! - [`dibujo`]: pinta el estado.
+//! - [`dibujo`]: pinta el estado, con el arte de [`arte`].
 //! - Aquí: el ciclo que une teclado, consultas y pantalla. Las consultas
 //!   corren aparte y su respuesta llega por un canal, así que una consulta
 //!   lenta nunca congela la interfaz.
 
 mod app;
+mod arte;
 mod dibujo;
 
 use std::error::Error;

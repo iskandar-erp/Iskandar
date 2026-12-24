@@ -1,7 +1,8 @@
 //! Contrato del binario con scripts y agentes: códigos de salida y qué va
 //! a stdout y qué a stderr.
 
-use std::process::{Command, Output};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Output, Stdio};
 
 fn iskandar(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_iskandar")).args(args).output().unwrap()
@@ -77,4 +78,45 @@ fn sin_terminal_nunca_se_abre_la_tui() {
     assert_eq!(tui.status.code(), Some(1));
     assert!(tui.stdout.is_empty());
     assert!(String::from_utf8_lossy(&tui.stderr).contains("--json"));
+}
+
+/// Quien arranca el servidor por SSH le da los secretos por stdin, y si se
+/// corta la sesión no debe quedar un proceso huérfano.
+#[test]
+fn serve_recibe_secretos_por_stdin_y_termina_al_cerrarse() {
+    let path = std::env::temp_dir().join(format!("iskandar-sec-{}.toml", std::process::id()));
+    std::fs::write(&path, "[providers.demo]\n").unwrap();
+    let mut hijo = Command::new(env!("CARGO_BIN_EXE_iskandar"))
+        .args(["--config", path.to_str().unwrap(), "serve", "--port", "0", "--secretos-stdin"])
+        .env_remove("ISKANDAR_API_TOKEN")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = hijo.stdin.take().unwrap();
+    stdin.write_all(b"ISKANDAR_API_TOKEN=valor-secreto\n\n").unwrap();
+
+    let mut lineas = BufReader::new(hijo.stderr.take().unwrap()).lines().map(Result::unwrap);
+    let mut log = String::new();
+    let url = loop {
+        let linea = lineas.next().unwrap_or_else(|| panic!("no arrancó:\n{log}"));
+        log.push_str(&linea);
+        if let Some((_, url)) = linea.split_once("escuchando en ") {
+            break url.trim().to_string();
+        }
+    };
+    // Por defecto solo escucha en este equipo.
+    assert!(url.starts_with("http://127.0.0.1:"), "{url}");
+    let cliente = Command::new(env!("CARGO_BIN_EXE_iskandar"))
+        .args(["--url", &url, "test", "--provider", "demo"])
+        .env("ISKANDAR_API_TOKEN", "valor-secreto")
+        .output()
+        .unwrap();
+    assert_eq!(cliente.status.code(), Some(0));
+
+    drop(stdin);
+    log.extend(lineas);
+    assert_eq!(hijo.wait().unwrap().code(), Some(0));
+    assert!(!log.contains("valor-secreto"));
+    std::fs::remove_file(&path).unwrap();
 }

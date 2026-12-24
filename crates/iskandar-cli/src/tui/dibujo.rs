@@ -1,14 +1,22 @@
-//! Dibuja el estado de la TUI. Usa los colores de la terminal (no RGB) y
-//! nunca depende solo del color para distinguir algo.
+//! Dibuja el estado de la TUI. Usa los colores de la terminal, salvo el
+//! degradado de la marca (paleta de 256), y nunca depende solo del color para
+//! distinguir algo.
 
 use iskandar_core::{Finding, Severity};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, Tabs, Wrap};
+use ratatui::widgets::{Block, BorderType, Cell, Paragraph, Row, Table, Tabs, Wrap};
 use ratatui::Frame;
 
 use super::app::{Acceso, App, Carga, Vista, LIMITE};
+use super::arte::{LETRERO, LLAMA};
+
+/// Degradado de la marca, de amarillo a rojo.
+const FUEGO: [u8; 6] = [220, 214, 208, 202, 166, 160];
+/// Tonos medios, legibles sobre fondo claro u oscuro.
+const ACENTO: Color = Color::Indexed(208);
+const BORDE: Color = Color::Indexed(166);
 
 pub fn dibujar(frame: &mut Frame, app: &mut App) {
     let [cabecera, pestanas, cuerpo, pie] = Layout::vertical([
@@ -32,7 +40,7 @@ pub fn dibujar(frame: &mut Frame, app: &mut App) {
         mensaje(frame, cuerpo, app.vista.titulo(), "Este provider no ofrece esta información.");
     } else {
         match app.vista {
-            Vista::Estado => estado(frame, cuerpo, app),
+            Vista::Inicio => inicio(frame, cuerpo, app),
             Vista::Auditoria => auditoria(frame, cuerpo, app),
             Vista::Esquema => esquema(frame, cuerpo, app),
             Vista::Clientes | Vista::Articulos => datos(frame, cuerpo, app),
@@ -63,7 +71,7 @@ fn linea_pie(app: &App) -> Line<'static> {
     }
     let mut ayuda = vec!["q salir", "Tab vista", "r recargar"];
     match app.vista {
-        Vista::Estado => {}
+        Vista::Inicio => ayuda.extend(["1-5 ir a", "J/K desplazar"]),
         Vista::Auditoria => ayuda.extend(["↑↓ hallazgo", "J/K detalle"]),
         Vista::Esquema => ayuda.extend(["↑↓ tabla", "Enter abrir", "J/K columnas", "/ filtrar"]),
         Vista::Clientes | Vista::Articulos => ayuda.extend(["↑↓ mover", "/ filtrar"]),
@@ -96,25 +104,117 @@ fn sin_datos<T>(frame: &mut Frame, area: Rect, titulo: &str, carga: &Carga<T>) -
     true
 }
 
-fn estado(frame: &mut Frame, area: Rect, app: &App) {
-    if sin_datos(frame, area, "Estado", &app.datos.estado) {
-        return;
+/// Líneas de arte con el degradado de la marca, de arriba a abajo.
+fn con_fuego(arte: &[&'static str]) -> Vec<Line<'static>> {
+    arte.iter()
+        .enumerate()
+        .map(|(i, l)| Line::from(*l).fg(Color::Indexed(FUEGO[i * FUEGO.len() / arte.len()])))
+        .collect()
+}
+
+fn inicio(frame: &mut Frame, area: Rect, app: &mut App) {
+    const IZQUIERDA: u16 = 36;
+    let ancho_letrero = LETRERO[0].chars().count() as u16;
+
+    let info = resumen(app);
+    let con_llama = area.width >= IZQUIERDA + 50;
+    let ancho_info = area.width.saturating_sub(4 + if con_llama { IZQUIERDA } else { 0 });
+    let mut alto = alto_envuelto(&info, ancho_info);
+    if con_llama {
+        alto = alto.max(LLAMA.len() + 4);
     }
-    let Some(e) = app.datos.estado.lista() else { return };
-    let conexion = match (&e.conexion.ok, &e.conexion.error) {
-        (true, _) => "OK".green().bold(),
-        (false, error) => {
-            format!("FALLÓ: {}", error.as_deref().unwrap_or("sin detalle")).red().bold()
+    let alto = u16::try_from(alto + 2).unwrap_or(u16::MAX);
+
+    // El letrero solo si no le quita espacio a la información.
+    let alto_letrero = LETRERO.len() as u16 + 2;
+    let con_letrero = area.width > ancho_letrero && area.height >= alto + alto_letrero;
+    let [arriba, panel, _] = Layout::vertical([
+        Constraint::Length(if con_letrero { alto_letrero } else { 0 }),
+        Constraint::Length(alto),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+
+    if con_letrero {
+        let mut lineas = vec![Line::default()];
+        lineas.extend(con_fuego(&LETRERO));
+        frame.render_widget(Paragraph::new(lineas), arriba.inner(Margin::new(1, 0)));
+    }
+
+    let titulo = concat!(" Iskandar v", env!("CARGO_PKG_VERSION"), " · AGPL-3.0 ");
+    let bloque = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(BORDE))
+        .title(Line::from(titulo).fg(ACENTO).bold().centered());
+    let interior = bloque.inner(panel).inner(Margin::new(1, 0));
+    frame.render_widget(bloque, panel);
+
+    let [izquierda, derecha] = Layout::horizontal([
+        Constraint::Length(if con_llama { IZQUIERDA } else { 0 }),
+        Constraint::Fill(1),
+    ])
+    .areas(interior);
+    if con_llama {
+        let mut lineas = con_fuego(&LLAMA);
+        lineas.extend([
+            Line::default(),
+            Line::from("El mismo fuego, traducido.").italic(),
+            Line::from(format!("{} · {}", app.provider().name, app.origen)).dim(),
+        ]);
+        frame.render_widget(Paragraph::new(lineas).centered(), izquierda);
+    }
+    texto_desplazable(frame, derecha, app, info);
+}
+
+/// Lo que hay que saber al abrir Iskandar: si conecta, si es seguro y qué se
+/// puede hacer.
+fn resumen(app: &App) -> Vec<Line<'static>> {
+    let titulo = |t: &'static str| Line::from(t).fg(ACENTO).bold();
+    let nombre = app.provider().name.clone();
+
+    let mut l = vec![titulo("Conexión")];
+    match &app.datos.estado {
+        Carga::Lista(e) => {
+            let provider = format!("{} v{}  ", e.provider, e.version);
+            l.push(Line::from(vec![
+                provider.into(),
+                match e.conexion.ok {
+                    true => "OK".green().bold(),
+                    false => "FALLÓ".red().bold(),
+                },
+            ]));
+            if let Some(error) = &e.conexion.error {
+                l.push(Line::from(error.clone()).red());
+            }
         }
-    };
-    let c = &e.capacidades;
-    let mut lineas = vec![
-        Line::from(vec!["Provider   ".dim(), format!("{} v{}", e.provider, e.version).into()]),
-        Line::from(vec!["Conexión   ".dim(), conexion]),
-        Line::default(),
-        Line::from("Módulos".bold()),
-    ];
-    for (nombre, activo) in [
+        Carga::Error(e) => l.push(Line::from(format!("Error: {e} (r para reintentar)")).red()),
+        _ => l.push(Line::from("Consultando…").dim()),
+    }
+
+    l.extend([Line::default(), titulo("Seguridad")]);
+    l.push(match &app.datos.auditoria {
+        _ if !app.provider().capacidades.security => {
+            Line::from("Este provider no ofrece auditoría").dim()
+        }
+        Carga::Lista(r) => {
+            let total = r.findings.len();
+            match r.findings.iter().filter(|f| f.is_blocking()).count() {
+                0 => Line::from(vec![
+                    "Sin bloqueos".green().bold(),
+                    format!("  {total} hallazgo(s)").into(),
+                ]),
+                n => Line::from(vec![
+                    "BLOQUEADA".red().bold(),
+                    format!("  {n} de {total} hallazgo(s): presiona 2 para resolverlos").into(),
+                ]),
+            }
+        }
+        Carga::Error(e) => Line::from(format!("No se pudo auditar: {e}")).red(),
+        _ => Line::from("Auditando…").dim(),
+    });
+
+    let c = &app.provider().capacidades;
+    let (si, no): (Vec<_>, Vec<_>) = [
         ("clientes", c.clientes),
         ("facturas", c.facturas),
         ("pedidos", c.pedidos),
@@ -122,22 +222,49 @@ fn estado(frame: &mut Frame, area: Rect, app: &App) {
         ("compras", c.compras),
         ("cuentas por cobrar", c.cxc),
         ("contabilidad", c.contabilidad),
-        ("auditoría de seguridad", c.security),
+        ("auditoría", c.security),
         ("esquema", c.esquema),
+    ]
+    .into_iter()
+    .partition(|(_, activo)| *activo);
+    let nombres = |v: Vec<(&str, bool)>| v.iter().map(|m| m.0).collect::<Vec<_>>().join(", ");
+    l.extend([Line::default(), titulo("Módulos")]);
+    if !si.is_empty() {
+        l.push(Line::from(vec!["disponibles: ".dim(), nombres(si).into()]));
+    }
+    if !no.is_empty() {
+        l.push(Line::from(format!("sin soporte: {}", nombres(no))).dim());
+    }
+
+    l.extend([Line::default(), titulo("Vistas")]);
+    for (tecla, vista, texto) in [
+        ("2", Vista::Auditoria, "riesgos de la conexión y cómo resolverlos"),
+        ("3", Vista::Esquema, "tablas y columnas de la base"),
+        ("4", Vista::Clientes, "buscar clientes"),
+        ("5", Vista::Articulos, "buscar artículos y precios"),
     ] {
-        lineas.push(match activo {
-            true => Line::from(format!("  [x] {nombre}")),
-            false => Line::from(format!("  [ ] {nombre}")).dim(),
-        });
+        l.push(Line::from(vec![
+            format!("{tecla} ").fg(ACENTO),
+            format!("{:<11}", vista.titulo()).into(),
+            texto.dim(),
+        ]));
     }
+
+    let url = match app.origen.starts_with("http") {
+        true => format!(" --url {}", app.origen),
+        false => String::new(),
+    };
+    l.extend([
+        Line::default(),
+        titulo("Scripts y agentes"),
+        Line::from(format!("iskandar test --provider {nombre} --json{url}")),
+        Line::from("iskandar --help".to_string()).dim(),
+    ]);
     if !app.avisos.is_empty() {
-        lineas.extend([Line::default(), Line::from("Providers no disponibles".bold())]);
-        lineas.extend(app.avisos.iter().map(|a| Line::from(format!("  {a}")).yellow()));
+        l.extend([Line::default(), titulo("Providers no disponibles")]);
+        l.extend(app.avisos.iter().map(|a| Line::from(a.clone()).yellow()));
     }
-    frame.render_widget(
-        Paragraph::new(lineas).wrap(Wrap { trim: false }).block(Block::bordered().title("Estado")),
-        area,
-    );
+    l
 }
 
 fn auditoria(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -352,7 +479,6 @@ fn tabla(
     frame.render_stateful_widget(t, area, app.seleccion());
 }
 
-/// Texto con el desplazamiento de J/K, sin dejar pasar del final.
 fn panel_desplazable(
     frame: &mut Frame,
     area: Rect,
@@ -360,29 +486,37 @@ fn panel_desplazable(
     titulo: &str,
     lineas: Vec<Line<'static>>,
 ) {
-    let ancho = area.width.saturating_sub(2).max(1) as usize;
-    // Estimación de líneas ya envueltas; una de más por el corte por palabras.
-    let alto: usize = lineas
+    let bloque = Block::bordered().title(titulo.to_string());
+    let interior = bloque.inner(area);
+    frame.render_widget(bloque, area);
+    texto_desplazable(frame, interior, app, lineas);
+}
+
+/// Texto con el desplazamiento de J/K, sin dejar pasar del final.
+fn texto_desplazable(frame: &mut Frame, area: Rect, app: &mut App, lineas: Vec<Line<'static>>) {
+    let maximo = alto_envuelto(&lineas, area.width).saturating_sub(area.height as usize);
+    app.desplazamiento = app.desplazamiento.min(u16::try_from(maximo).unwrap_or(u16::MAX));
+    frame.render_widget(
+        Paragraph::new(lineas).wrap(Wrap { trim: false }).scroll((app.desplazamiento, 0)),
+        area,
+    );
+}
+
+/// Estimación de las líneas ya envueltas; una de más por el corte por palabras.
+fn alto_envuelto(lineas: &[Line], ancho: u16) -> usize {
+    let ancho = ancho.max(1) as usize;
+    lineas
         .iter()
         .map(|l| match l.width() {
             w if w <= ancho => 1,
             w => w.div_ceil(ancho) + 1,
         })
-        .sum();
-    let maximo = alto.saturating_sub(area.height.saturating_sub(2) as usize);
-    app.desplazamiento = app.desplazamiento.min(u16::try_from(maximo).unwrap_or(u16::MAX));
-    frame.render_widget(
-        Paragraph::new(lineas)
-            .wrap(Wrap { trim: false })
-            .scroll((app.desplazamiento, 0))
-            .block(Block::bordered().title(titulo.to_string())),
-        area,
-    );
+        .sum()
 }
 
 #[cfg(test)]
 mod tests {
-    use iskandar_core::{Disposition, EsquemaModule};
+    use iskandar_core::{Disposition, EsquemaModule, EstadoConexion};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -395,6 +529,23 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(ancho, alto)).unwrap();
         t.draw(|f| dibujar(f, app)).unwrap();
         t.backend().to_string()
+    }
+
+    #[tokio::test]
+    async fn inicio_resume_y_se_adapta_al_tamano() {
+        let mut a = app(Vista::Inicio);
+        assert!(pantalla(&mut a, 120, 45).contains("Consultando"));
+        a.recibir(0, Respuesta::Estado(Ok(EstadoConexion::probar(&Demo).await)));
+        a.recibir(0, Respuesta::Auditoria(Ok(reporte(Disposition::Blocking).await)));
+
+        let grande = pantalla(&mut a, 120, 45);
+        for t in [LETRERO[0].trim_end(), LLAMA[8].trim(), "OK", "BLOQUEADA", "--json"] {
+            assert!(grande.contains(t), "falta {t} en:\n{grande}");
+        }
+        // En 80x24 se omite el arte antes que la información.
+        let chica = pantalla(&mut a, 80, 24);
+        assert!(!chica.contains(LETRERO[0].trim_end()) && !chica.contains(LLAMA[8].trim()));
+        assert!(chica.contains("BLOQUEADA") && chica.contains("Módulos"), "{chica}");
     }
 
     #[tokio::test]

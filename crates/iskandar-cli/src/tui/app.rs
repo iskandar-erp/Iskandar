@@ -16,7 +16,7 @@ const PAGINA: usize = 10;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum Vista {
     #[default]
-    Estado,
+    Inicio,
     Auditoria,
     Esquema,
     Clientes,
@@ -25,11 +25,11 @@ pub enum Vista {
 
 impl Vista {
     pub const TODAS: [Vista; 5] =
-        [Vista::Estado, Vista::Auditoria, Vista::Esquema, Vista::Clientes, Vista::Articulos];
+        [Vista::Inicio, Vista::Auditoria, Vista::Esquema, Vista::Clientes, Vista::Articulos];
 
     pub fn titulo(self) -> &'static str {
         match self {
-            Vista::Estado => "Estado",
+            Vista::Inicio => "Inicio",
             Vista::Auditoria => "Auditoría",
             Vista::Esquema => "Esquema",
             Vista::Clientes => "Clientes",
@@ -195,7 +195,7 @@ impl App {
     pub fn disponible(&self) -> bool {
         let c = &self.provider().capacidades;
         match self.vista {
-            Vista::Estado => true,
+            Vista::Inicio => true,
             Vista::Auditoria => c.security,
             Vista::Esquema => c.esquema,
             Vista::Clientes => c.clientes,
@@ -225,9 +225,12 @@ impl App {
         }
         let filtro = self.filtro().to_string();
         match self.vista {
-            Vista::Estado => {
+            Vista::Inicio => {
                 if self.datos.estado.iniciar() {
                     p.push(Peticion::Estado);
+                }
+                if self.provider().capacidades.security && self.datos.auditoria.iniciar() {
+                    p.push(Peticion::Auditoria);
                 }
             }
             Vista::Auditoria => {
@@ -378,7 +381,10 @@ impl App {
     fn recargar(&mut self) {
         let d = &mut self.datos;
         match self.vista {
-            Vista::Estado => d.estado = Carga::Pendiente,
+            Vista::Inicio => {
+                d.estado = Carga::Pendiente;
+                d.auditoria = Carga::Pendiente;
+            }
             Vista::Auditoria => d.auditoria = Carga::Pendiente,
             Vista::Esquema => {
                 d.tablas = Carga::Pendiente;
@@ -435,7 +441,7 @@ impl App {
 
     fn total(&self) -> usize {
         match self.vista {
-            Vista::Estado => 0,
+            Vista::Inicio => 0,
             Vista::Auditoria => self.hallazgos().len(),
             Vista::Esquema => self.tablas_visibles().len(),
             Vista::Clientes => self.datos.clientes.lista().map_or(0, Vec::len),
@@ -506,11 +512,11 @@ pub mod tests {
 
     #[test]
     fn no_repite_consultas_en_curso() {
-        let mut a = app(Vista::Estado);
-        assert_eq!(a.pendientes(), [Peticion::Estado]);
+        let mut a = app(Vista::Inicio);
+        assert_eq!(a.pendientes(), [Peticion::Estado, Peticion::Auditoria]);
         assert!(a.pendientes().is_empty());
         pulsar(&mut a, "r");
-        assert_eq!(a.pendientes(), [Peticion::Estado]);
+        assert_eq!(a.pendientes(), [Peticion::Estado, Peticion::Auditoria]);
     }
 
     #[tokio::test]

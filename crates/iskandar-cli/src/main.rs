@@ -23,6 +23,7 @@ mod config;
 mod demo;
 mod operaciones;
 mod salida;
+mod secretos;
 mod tui;
 
 use std::collections::HashMap;
@@ -96,10 +97,15 @@ enum Command {
         /// Puerto; si se omite, usa el de la configuración (default 8080).
         #[arg(long)]
         port: Option<u16>,
-        /// Dirección donde escuchar. Usa 127.0.0.1 si solo te conectas desde
-        /// este equipo o por un túnel SSH: el tráfico no va cifrado.
-        #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::UNSPECIFIED))]
+        /// Dirección donde escuchar. El valor por defecto solo admite este
+        /// equipo y túneles SSH; 0.0.0.0 abre toda la red, sin cifrar.
+        #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
         host: IpAddr,
+        /// Lee los secretos de stdin: líneas CLAVE=valor con
+        /// ISKANDAR_API_TOKEN o ISKANDAR_<PROVIDER>_PASSWORD, y una línea
+        /// vacía al final. El servidor termina cuando stdin se cierra.
+        #[arg(long)]
+        secretos_stdin: bool,
     },
     /// Abre la interfaz de terminal (solo lectura).
     Tui {
@@ -215,7 +221,9 @@ async fn ejecutar(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
         Command::Init { provider, dll_path, usuario, password } => {
             init(config, &provider, dll_path.as_deref(), &usuario, password.as_deref())?;
         }
-        Command::Serve { port, host } => serve(config, host, port).await?,
+        Command::Serve { port, host, secretos_stdin } => {
+            serve(config, host, port, secretos_stdin).await?
+        },
         Command::Tui { provider, vista, demo } => {
             if !hay_terminal() {
                 return Err("la TUI necesita una terminal interactiva; para scripts y agentes usa \
@@ -419,8 +427,20 @@ async fn serve(
     config_path: &Path,
     host: IpAddr,
     port: Option<u16>,
+    secretos_stdin: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let config = load_config(config_path)?;
+    let mut config = load_config(config_path)?;
+    if secretos_stdin {
+        if std::io::stdin().is_terminal() {
+            return Err("--secretos-stdin no acepta una terminal: los secretos se verían en \
+                        pantalla"
+                .into());
+        }
+        let pares = secretos::leer(std::io::stdin().lock())?;
+        secretos::aplicar(pares, &mut config, |v| {
+            std::env::var_os(v).is_some_and(|valor| !valor.is_empty())
+        })?;
+    }
     let registry = build_registry();
     let waivers = load_waivers(config_path)?;
 
@@ -497,6 +517,27 @@ async fn serve(
 
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
     tracing::info!("Iskandar escuchando en http://{}", listener.local_addr()?);
-    axum::serve(listener, app).await?;
+    if !host.is_loopback() {
+        tracing::warn!("accesible desde la red SIN cifrar: el token y los datos son visibles en ella");
+    }
+    let servidor = axum::serve(listener, app);
+    if secretos_stdin {
+        servidor.with_graceful_shutdown(cierre_de_stdin()).await?;
+    } else {
+        servidor.await?;
+    }
     Ok(())
+}
+
+/// Termina cuando stdin se cierra, es decir, cuando desaparece quien arrancó
+/// el servidor: así no queda huérfano al cortarse una sesión SSH.
+async fn cierre_de_stdin() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // Un hilo propio: el runtime esperaría a una lectura bloqueada al salir.
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let _ = tx.send(());
+    });
+    let _ = rx.await;
+    tracing::info!("stdin se cerró: el servidor termina");
 }

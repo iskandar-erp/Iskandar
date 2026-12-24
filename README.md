@@ -107,7 +107,7 @@ El provider de Microsip solo corre en Windows, pero puedes usarlo desde macOS o 
 En Windows, con `ISKANDAR_API_TOKEN` definido con un valor largo y aleatorio:
 
 ```powershell
-iskandar serve --host 127.0.0.1
+iskandar serve
 ```
 
 En tu equipo, un túnel SSH y el mismo token (necesitas el servidor OpenSSH activo en Windows):
@@ -119,7 +119,9 @@ read -rs ISKANDAR_API_TOKEN && export ISKANDAR_API_TOKEN
 iskandar tui --url http://127.0.0.1:8080
 ```
 
-`--url` también funciona con `test`, `audit` y `schema` (excepto `--valores` y `--muestra`), y puede darse en `ISKANDAR_URL`. Iskandar no cifra el tráfico: sin túnel ni VPN, el token y los datos del ERP son visibles en la red. Ten en cuenta que `serve` escucha en todas las interfaces si no indicas `--host`.
+`--url` también funciona con `test`, `audit` y `schema` (excepto `--valores` y `--muestra`), y puede darse en `ISKANDAR_URL`. Iskandar no cifra el tráfico: sin túnel ni VPN, el token y los datos del ERP son visibles en la red. Por eso `serve` solo escucha en `127.0.0.1`; para abrirlo a la red hay que pedirlo con `--host 0.0.0.0`.
+
+Para no dejar secretos en Windows, `serve --secretos-stdin` los recibe por la entrada estándar: líneas `ISKANDAR_API_TOKEN=...` e `ISKANDAR_MICROSIP_PASSWORD=...` y una línea vacía al final. El servidor termina cuando esa entrada se cierra.
 
 ---
 
