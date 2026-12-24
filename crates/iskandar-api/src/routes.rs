@@ -1,7 +1,7 @@
 //! Rutas REST universales sobre los providers activos.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, StatusCode};
@@ -26,6 +26,8 @@ pub struct ApiState {
     providers: HashMap<String, Arc<dyn ERPProvider>>,
     api_token: String,
     ajuste_reporte: Option<AjusteReporte>,
+    /// Providers cuya última auditoría salió sin hallazgos bloqueantes.
+    sin_bloqueos: Mutex<HashSet<String>>,
 }
 
 impl ApiState {
@@ -34,6 +36,7 @@ impl ApiState {
             providers,
             api_token,
             ajuste_reporte: None,
+            sin_bloqueos: Mutex::default(),
         }
     }
 
@@ -51,6 +54,45 @@ impl ApiState {
             .cloned()
             .map(ERPClient::new)
             .ok_or_else(|| ApiError(IskandarError::UnknownProvider(nombre.to_string())))
+    }
+
+    /// Como [`Self::client`], para las rutas que leen o escriben datos del
+    /// ERP: con hallazgos bloqueantes no se entrega. Solo audita si nadie lo
+    /// ha hecho ya, porque cada auditoría abre conexiones con el ERP.
+    async fn client_de_datos(&self, nombre: &str) -> Result<ERPClient, ApiError> {
+        let client = self.client(nombre)?;
+        let permitido = client.provider().security().is_none()
+            || self.sin_bloqueos().contains(nombre)
+            || self.auditar(nombre).await?.gate().is_clear();
+        if !permitido {
+            return Err(IskandarError::SecurityBlocked(nombre.to_string()).into());
+        }
+        Ok(client)
+    }
+
+    /// Corre la auditoría y recuerda si permite usar los datos.
+    async fn auditar(&self, nombre: &str) -> Result<AuditReport, ApiError> {
+        let client = self.client(nombre)?;
+        // Si esta auditoría falla, la anterior ya no respalda nada.
+        self.sin_bloqueos().remove(nombre);
+        let mut reporte = client
+            .security()?
+            .security_audit()
+            .await
+            .map_err(|e| IskandarError::Connection(e.to_string()))?;
+        if let Some(ajuste) = &self.ajuste_reporte {
+            ajuste(&mut reporte);
+        }
+        if reporte.gate().is_clear() {
+            self.sin_bloqueos().insert(nombre.to_string());
+        }
+        Ok(reporte)
+    }
+
+    fn sin_bloqueos(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.sin_bloqueos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -145,16 +187,7 @@ async fn auditar(
     State(state): State<Arc<ApiState>>,
     Path(provider): Path<String>,
 ) -> Result<Json<AuditReport>, ApiError> {
-    let client = state.client(&provider)?;
-    let mut reporte = client
-        .security()?
-        .security_audit()
-        .await
-        .map_err(|e| IskandarError::Connection(e.to_string()))?;
-    if let Some(ajuste) = &state.ajuste_reporte {
-        ajuste(&mut reporte);
-    }
-    Ok(Json(reporte))
+    Ok(Json(state.auditar(&provider).await?))
 }
 
 async fn listar_tablas(
@@ -178,7 +211,7 @@ async fn listar_clientes(
     Path(provider): Path<String>,
     Query(filtro): Query<FiltroClientes>,
 ) -> Result<Json<Vec<Cliente>>, ApiError> {
-    let client = state.client(&provider)?;
+    let client = state.client_de_datos(&provider).await?;
     Ok(Json(client.clientes()?.listar(filtro).await?))
 }
 
@@ -186,7 +219,7 @@ async fn obtener_cliente(
     State(state): State<Arc<ApiState>>,
     Path((provider, id)): Path<(String, String)>,
 ) -> Result<Json<Cliente>, ApiError> {
-    let client = state.client(&provider)?;
+    let client = state.client_de_datos(&provider).await?;
     let id = EntidadId::parse(&id);
     Ok(Json(client.clientes()?.obtener(&id).await?))
 }
@@ -196,7 +229,7 @@ async fn crear_factura(
     Path(provider): Path<String>,
     Json(factura): Json<NuevaFactura>,
 ) -> Result<(StatusCode, Json<Factura>), ApiError> {
-    let client = state.client(&provider)?;
+    let client = state.client_de_datos(&provider).await?;
     let creada = client.facturas()?.crear(factura).await?;
     Ok((StatusCode::CREATED, Json(creada)))
 }
@@ -205,7 +238,7 @@ async fn obtener_factura(
     State(state): State<Arc<ApiState>>,
     Path((provider, id)): Path<(String, String)>,
 ) -> Result<Json<Factura>, ApiError> {
-    let client = state.client(&provider)?;
+    let client = state.client_de_datos(&provider).await?;
     let id = EntidadId::parse(&id);
     Ok(Json(client.facturas()?.obtener(&id).await?))
 }
@@ -215,7 +248,7 @@ async fn listar_articulos(
     Path(provider): Path<String>,
     Query(filtro): Query<FiltroArticulos>,
 ) -> Result<Json<Vec<Articulo>>, ApiError> {
-    let client = state.client(&provider)?;
+    let client = state.client_de_datos(&provider).await?;
     Ok(Json(client.inventario()?.articulos(filtro).await?))
 }
 
@@ -224,7 +257,7 @@ async fn crear_credito(
     Path(provider): Path<String>,
     Json(credito): Json<NuevoCredito>,
 ) -> Result<(StatusCode, Json<Credito>), ApiError> {
-    let client = state.client(&provider)?;
+    let client = state.client_de_datos(&provider).await?;
     let creado = client.cxc()?.crear_credito(credito).await?;
     Ok((StatusCode::CREATED, Json(creado)))
 }
@@ -248,6 +281,7 @@ impl IntoResponse for ApiError {
                 StatusCode::NOT_IMPLEMENTED
             }
             IskandarError::Validation(_) | IskandarError::Config(_) => StatusCode::BAD_REQUEST,
+            IskandarError::SecurityBlocked(_) => StatusCode::FORBIDDEN,
             IskandarError::Connection(_)
             | IskandarError::Provider { .. }
             | IskandarError::Io(_) => StatusCode::BAD_GATEWAY,

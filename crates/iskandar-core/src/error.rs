@@ -30,6 +30,14 @@ pub enum IskandarError {
     #[error("no encontrado: {0}")]
     NotFound(String),
 
+    /// La auditoría del sistema al que se conecta el provider encontró
+    /// hallazgos bloqueantes: no se usan sus datos hasta resolverlos.
+    #[error(
+        "el provider '{0}' tiene hallazgos de seguridad bloqueantes: revisa su auditoría y \
+         resuélvelos para poder usar sus datos"
+    )]
+    SecurityBlocked(String),
+
     /// Error nativo reportado por el ERP subyacente.
     ///
     /// `code` es el código tal como lo regresa el sistema (en Microsip,

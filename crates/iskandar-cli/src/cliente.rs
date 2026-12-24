@@ -212,20 +212,101 @@ fn codificar(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
     use std::sync::Arc;
 
+    use async_trait::async_trait;
     use iskandar_api::ApiState;
-    use iskandar_core::ERPProvider;
+    use iskandar_core::models::Pais;
+    use iskandar_core::{
+        AuditError, ClientesModule, Disposition, ERPProvider, EsquemaModule, InventarioModule,
+        SecurityAudit,
+    };
 
     use super::*;
     use crate::demo::Demo;
 
     fn router(token: &str) -> Router {
-        let demo: Arc<dyn ERPProvider> = Arc::new(Demo);
+        router_de(Arc::new(Demo), token)
+    }
+
+    fn router_de(provider: Arc<dyn ERPProvider>, token: &str) -> Router {
         iskandar_api::router(Arc::new(ApiState::new(
-            HashMap::from([("demo".to_string(), demo)]),
+            HashMap::from([(provider.name().to_string(), provider)]),
             token.into(),
         )))
+    }
+
+    /// Los datos del demo, con una auditoría que se puede bloquear.
+    #[derive(Default)]
+    struct Vigilado {
+        bloqueado: AtomicBool,
+        auditorias: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ERPProvider for Vigilado {
+        fn name(&self) -> &'static str {
+            "vigilado"
+        }
+        fn version(&self) -> String {
+            "1".into()
+        }
+        fn paises(&self) -> &[Pais] {
+            &[]
+        }
+        fn clientes(&self) -> Option<&dyn ClientesModule> {
+            Some(&Demo)
+        }
+        fn inventario(&self) -> Option<&dyn InventarioModule> {
+            Some(&Demo)
+        }
+        fn esquema(&self) -> Option<&dyn EsquemaModule> {
+            Some(&Demo)
+        }
+        fn security(&self) -> Option<&dyn SecurityAudit> {
+            Some(self)
+        }
+    }
+
+    #[async_trait]
+    impl SecurityAudit for Vigilado {
+        async fn security_audit(&self) -> Result<AuditReport, AuditError> {
+            self.auditorias.fetch_add(1, Relaxed);
+            let mut reporte = Demo.security_audit().await?;
+            if self.bloqueado.load(Relaxed) {
+                reporte.findings[0].disposition = Disposition::Blocking;
+            }
+            Ok(reporte)
+        }
+    }
+
+    /// La regla vive en el servidor: ningún consumidor puede olvidarla.
+    #[tokio::test]
+    async fn con_hallazgos_bloqueantes_no_se_entregan_datos() {
+        let p = Arc::new(Vigilado::default());
+        let api = ClienteApi::en_proceso(router_de(p.clone(), "t"), "t".into());
+        let clientes = || api.clientes("vigilado", "", 5, 1);
+        let articulos = || api.articulos("vigilado", "", 5, 1);
+
+        p.bloqueado.store(true, Relaxed);
+        assert!(clientes().await.unwrap_err().contains("bloqueantes"));
+        assert!(articulos().await.unwrap_err().contains("bloqueantes"));
+        // El diagnóstico sigue disponible: es lo que permite resolverlo.
+        assert!(api.tablas("vigilado").await.is_ok());
+        assert!(!api.auditoria("vigilado").await.unwrap().gate().is_clear());
+
+        // Resuelto, se vuelve a permitir, sin auditar en cada consulta.
+        p.bloqueado.store(false, Relaxed);
+        assert!(clientes().await.is_ok());
+        let auditorias = p.auditorias.load(Relaxed);
+        assert!(clientes().await.is_ok() && articulos().await.is_ok());
+        assert_eq!(p.auditorias.load(Relaxed), auditorias);
+
+        // Una auditoría posterior con bloqueantes cierra el acceso.
+        p.bloqueado.store(true, Relaxed);
+        api.auditoria("vigilado").await.unwrap();
+        assert!(clientes().await.is_err());
     }
 
     async fn servidor(token: &str) -> String {

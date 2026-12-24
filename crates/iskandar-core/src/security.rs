@@ -25,13 +25,13 @@
 //! v1: `SecurityAudit` es un módulo OPCIONAL de [`crate::ERPProvider`] (mismo
 //! patrón que `clientes()`/`facturas()`), no un supertrait — un provider que
 //! no aplica (p. ej. un futuro ERP cloud sin superficie de credenciales de
-//! fábrica) simplemente no lo implementa y devuelve `None`. El audit nunca
-//! corre por request: corre bajo demanda (`iskandar audit`) y una vez al
-//! boot de `serve`, antes de levantar el listener. La política de v1 es
-//! todo-o-nada a nivel proceso: si `gate()` de CUALQUIER provider configurado
-//! da `Blocked`, el proceso completo se rehúsa a arrancar. No hay "modo
-//! gated parcial" ni endpoint HTTP para el reporte en v1 — si algún día se
-//! quiere exponer por API, es un cambio aparte.
+//! fábrica) simplemente no lo implementa y devuelve `None`. El audit no corre
+//! en cada request: corre bajo demanda (`iskandar audit` y la ruta
+//! `auditoria` de la API) y, si nadie lo ha pedido, antes del primer acceso a
+//! los datos de un provider. Esa regla la aplica `iskandar-api`, así que
+//! vale para todo el que pase por ahí: HTTP y TUI. `serve` es más
+//! estricto: si `gate()` de CUALQUIER provider configurado da `Blocked`, el
+//! proceso completo se rehúsa a arrancar.
 //!
 //! Waivers (`Reverify::OwnerWaiver`) quedan diferidos a v2: el tipo existe
 //! (porque es parte de `Remediation`), pero no hay persistencia de waivers
