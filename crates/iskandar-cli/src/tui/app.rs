@@ -41,6 +41,11 @@ impl Vista {
         matches!(self, Vista::Esquema | Vista::Clientes | Vista::Articulos)
     }
 
+    /// Si Enter abre el detalle de la fila seleccionada.
+    pub fn con_ficha(self) -> bool {
+        matches!(self, Vista::Clientes | Vista::Articulos)
+    }
+
     fn mover(self, pasos: usize) -> Vista {
         Self::TODAS[(self as usize + pasos) % Self::TODAS.len()]
     }
@@ -128,6 +133,8 @@ pub struct App {
     pub datos: Datos,
     /// Texto en edición; `None` si no se está escribiendo un filtro.
     pub edicion: Option<String>,
+    /// Detalle abierto del cliente o artículo seleccionado.
+    pub ficha: bool,
     /// Desplazamiento del panel de detalle.
     pub desplazamiento: u16,
     epoca: u64,
@@ -171,6 +178,7 @@ impl App {
             ayuda: false,
             datos: Datos::default(),
             edicion: None,
+            ficha: false,
             desplazamiento: 0,
             epoca: 0,
             salir: false,
@@ -338,15 +346,22 @@ impl App {
             KeyCode::Char('J') => self.desplazamiento = self.desplazamiento.saturating_add(1),
             KeyCode::Char('K') => self.desplazamiento = self.desplazamiento.saturating_sub(1),
             KeyCode::Enter if self.vista == Vista::Esquema => self.abrir_tabla(),
+            KeyCode::Enter if self.vista.con_ficha() && self.total() > 0 => {
+                self.ficha = !self.ficha;
+                self.desplazamiento = 0;
+            }
             KeyCode::F(2) | KeyCode::Char('/') if self.vista.con_filtro() => {
                 self.edicion = Some(self.filtro().to_string());
             }
-            KeyCode::Esc if self.filtro().is_empty() => self.salir = true,
-            KeyCode::Esc => self.aplicar_filtro(String::new()),
+            // Un paso atrás cada vez; salir es con q.
+            KeyCode::Esc if self.ficha => self.ficha = false,
+            KeyCode::Esc if !self.filtro().is_empty() => self.aplicar_filtro(String::new()),
+            KeyCode::Esc => self.ir_a(Vista::Inicio),
             KeyCode::F(3) | KeyCode::Char('r') => self.recargar(),
             KeyCode::Char('p') if self.hay_varios_providers() => {
                 self.actual = (self.actual + 1) % self.providers.len();
                 self.datos = Datos::default();
+                self.ficha = false;
                 self.desplazamiento = 0;
                 self.epoca += 1;
             }
@@ -378,6 +393,7 @@ impl App {
         self.menu = vista as usize;
         if vista != self.vista {
             self.vista = vista;
+            self.ficha = false;
             self.desplazamiento = 0;
             // Sus datos pudieron llegar mientras se veía otra vista.
             self.ajustar_seleccion();
@@ -390,6 +406,7 @@ impl App {
             return;
         }
         self.datos.filtros[self.vista as usize] = texto;
+        self.ficha = false;
         match self.vista {
             Vista::Clientes => self.datos.clientes = Carga::Pendiente,
             Vista::Articulos => self.datos.articulos = Carga::Pendiente,
@@ -480,7 +497,7 @@ impl App {
         let i = nueva(actual, total).min(total - 1);
         if i != actual {
             self.seleccion().select(Some(i));
-            if self.vista == Vista::Auditoria {
+            if self.vista == Vista::Auditoria || self.ficha {
                 self.desplazamiento = 0;
             }
         }
@@ -502,7 +519,7 @@ fn reiniciar<T>(carga: &mut Carga<T>) {
 
 #[cfg(test)]
 pub mod tests {
-    use iskandar_core::{Disposition, ERPProvider, SecurityAudit};
+    use iskandar_core::{ClientesModule, Disposition, ERPProvider, SecurityAudit};
 
     use super::*;
     use crate::demo::Demo;
@@ -596,9 +613,10 @@ pub mod tests {
         // Esc quita el filtro.
         pulsar(&mut a, "\u{1b}");
         assert_eq!(a.tablas_visibles().len(), 3);
-        // Sin filtro que quitar, sale.
-        assert!(!a.salir);
-        pulsar(&mut a, "\u{1b}");
+        // Sin filtro que quitar, vuelve a Inicio; ahí no hace nada.
+        pulsar(&mut a, "\u{1b}\u{1b}");
+        assert!(a.vista == Vista::Inicio && !a.salir);
+        pulsar(&mut a, "q");
         assert!(a.salir);
     }
 
@@ -622,6 +640,22 @@ pub mod tests {
         assert_eq!(a.menu, 3);
         a.tecla(KeyEvent::from(KeyCode::F(2)));
         assert!(a.edicion.is_some());
+    }
+
+    #[tokio::test]
+    async fn enter_abre_el_detalle_y_esc_lo_cierra_antes_que_el_filtro() {
+        let mut a = app(Vista::Clientes);
+        pulsar(&mut a, "\n");
+        assert!(!a.ficha, "sin filas no hay detalle");
+        pulsar(&mut a, "/a\n");
+        let clientes = Demo.listar(Default::default()).await.unwrap();
+        a.recibir(0, Respuesta::Clientes("a".into(), Ok(clientes)));
+        pulsar(&mut a, "\nj");
+        assert!(a.ficha && a.seleccion().selected() == Some(1));
+        pulsar(&mut a, "\u{1b}");
+        assert!(!a.ficha && a.filtro() == "a");
+        pulsar(&mut a, "\n5");
+        assert!(!a.ficha);
     }
 
     #[test]

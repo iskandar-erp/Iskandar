@@ -1,6 +1,7 @@
 //! Dibuja el estado de la TUI. Usa el fondo y el texto de la terminal más un
 //! color de acento, y nunca depende solo del color para distinguir algo.
 
+use iskandar_core::models::{Articulo, Cliente, Extra};
 use iskandar_core::{Finding, Severity};
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Style, Stylize};
@@ -90,7 +91,7 @@ fn marco(frame: &mut Frame, area: Rect, app: &App) -> Rect {
     );
     frame.render_widget(origen(app).centered(), centro);
     frame.render_widget(Line::from(hora).fg(ACENTO).right_aligned(), reloj);
-    frame.render_widget(linea_pie(app, "   "), linea(abajo - 1));
+    frame.render_widget(linea_pie(app, "   ", area.width - 4), linea(abajo - 1));
 
     let b = bloque("NAVEGACIÓN");
     let nav = Rect::new(area.x + 1, cabecera + 1, NAVEGACION, pie - cabecera - 1)
@@ -122,7 +123,7 @@ fn compacto(frame: &mut Frame, area: Rect, app: &App) -> Rect {
     frame.render_widget(titulo, cabecera);
     let titulos = Vista::TODAS.iter().zip(1..).map(|(v, i)| format!("{i} {}", v.titulo()));
     frame.render_widget(Tabs::new(titulos).select(app.menu).highlight_style(SELECCION), pestanas);
-    frame.render_widget(linea_pie(app, " "), pie);
+    frame.render_widget(linea_pie(app, " ", pie.width), pie);
     cuerpo.inner(Margin::new(1, 0))
 }
 
@@ -136,8 +137,9 @@ fn origen(app: &App) -> Line<'static> {
     Line::from(spans)
 }
 
-/// Solo las teclas que hacen algo en la vista actual; el resto, en F1.
-fn linea_pie(app: &App, separador: &'static str) -> Line<'static> {
+/// Solo las teclas que hacen algo en la vista actual y que caben enteras; el
+/// resto, en F1.
+fn linea_pie(app: &App, separador: &'static str, ancho: u16) -> Line<'static> {
     if let Some(texto) = &app.edicion {
         return Line::from(vec![
             " Buscar: ".fg(ACENTO).bold(),
@@ -154,12 +156,28 @@ fn linea_pie(app: &App, separador: &'static str) -> Line<'static> {
     if matches!(app.vista, Vista::Inicio | Vista::Esquema) {
         teclas.push(("Enter", "Seleccionar"));
     }
-    teclas.push(("Esc", if app.filtro().is_empty() { "Salir" } else { "Quitar filtro" }));
+    if app.vista.con_ficha() && !app.ficha {
+        teclas.push(("Enter", "Detalle"));
+    }
+    if app.ficha {
+        teclas.push(("Esc", "Cerrar detalle"));
+    } else if !app.filtro().is_empty() {
+        teclas.push(("Esc", "Quitar filtro"));
+    } else if app.vista != Vista::Inicio {
+        teclas.push(("Esc", "Inicio"));
+    }
+    teclas.push(("q", "Salir"));
     teclas.push(("↑/↓", "Navegar"));
     if app.hay_varios_providers() {
         teclas.push(("p", "Provider"));
     }
-    let spans = teclas.into_iter().flat_map(|(tecla, texto)| {
+    let mut usado = 0;
+    let caben = teclas.into_iter().take_while(|(tecla, texto)| {
+        let fin = usado + 2 + Span::raw(*tecla).width() + Span::raw(*texto).width();
+        usado = fin + separador.len();
+        fin <= ancho as usize
+    });
+    let spans = caben.flat_map(|(tecla, texto)| {
         [" ".into(), tecla.fg(ACENTO), " ".into(), texto.into(), separador.into()]
     });
     Line::from(spans.collect::<Vec<Span>>())
@@ -170,11 +188,11 @@ fn ayuda(frame: &mut Frame, area: Rect, app: &App) {
         ("1-5, Tab", "ir a una vista"),
         ("↑ ↓, j k", "moverse por la lista o el menú"),
         ("AvPág RePág", "avanzar o retroceder 10"),
-        ("Enter", "abrir la vista o la tabla elegida"),
+        ("Enter", "abrir la vista, la tabla o el detalle"),
         ("J K", "desplazar el texto o el detalle"),
         ("F2, /", "buscar en Esquema, Clientes y Artículos"),
         ("F3, r", "volver a consultar"),
-        ("Esc", "quitar el filtro; si no hay, salir"),
+        ("Esc", "cerrar el detalle, el filtro o la vista"),
         ("q, Ctrl+C", "salir"),
     ];
     if app.hay_varios_providers() {
@@ -347,6 +365,7 @@ fn datos(frame: &mut Frame, area: Rect, app: &mut App) {
         }
     }
 
+    let area = ficha(frame, area, app);
     let (filas, encabezado, anchos): (Vec<Row>, _, _) = if app.vista == Vista::Clientes {
         if sin_datos(frame, area, titulo, &app.datos.clientes) {
             return;
@@ -375,29 +394,38 @@ fn datos(frame: &mut Frame, area: Rect, app: &mut App) {
         if sin_datos(frame, area, titulo, &app.datos.articulos) {
             return;
         }
+        // No todos los providers la calculan: sin ningún dato, sobra la columna.
+        let con_existencia =
+            app.datos.articulos.lista().into_iter().flatten().any(|a| a.existencia.is_some());
+        let columnas = if con_existencia { 4 } else { 3 };
         let filas = app.datos.articulos.lista().into_iter().flatten().map(|a| {
-            let numero = |d: &Option<_>| d.map_or("—".into(), |d: rust_decimal::Decimal| d.to_string());
-            Row::new([
+            let celdas = [
                 Cell::from(a.id.to_string()),
                 Cell::from(a.nombre.clone()),
-                Cell::from(Line::from(numero(&a.precio_lista)).right_aligned()),
-                Cell::from(Line::from(numero(&a.existencia)).right_aligned()),
-            ])
+                Cell::from(Line::from(o_guion(&a.precio_lista)).right_aligned()),
+                Cell::from(Line::from(o_guion(&a.existencia)).right_aligned()),
+            ];
+            Row::new(celdas.into_iter().take(columnas))
         });
         (
             filas.collect(),
-            Row::new([
-                Cell::from("ID"),
-                Cell::from("Nombre"),
-                Cell::from(Line::from("Precio lista").right_aligned()),
-                Cell::from(Line::from("Existencia").right_aligned()),
-            ]),
-            vec![
+            Row::new(
+                [
+                    Cell::from("ID"),
+                    Cell::from("Nombre"),
+                    Cell::from(Line::from("Precio lista").right_aligned()),
+                    Cell::from(Line::from("Existencia").right_aligned()),
+                ]
+                .into_iter()
+                .take(columnas),
+            ),
+            [
                 Constraint::Length(8),
                 Constraint::Fill(1),
                 Constraint::Length(14),
                 Constraint::Length(12),
-            ],
+            ][..columnas]
+                .to_vec(),
         )
     };
 
@@ -412,6 +440,66 @@ fn datos(frame: &mut Frame, area: Rect, app: &mut App) {
         return mensaje(frame, area, &titulo, "Sin resultados.");
     }
     tabla(frame, area, app, &titulo, Some(encabezado.bold()), filas, &anchos);
+}
+
+/// Si está abierto, dibuja abajo el detalle de la fila seleccionada, con los
+/// valores completos. Devuelve el área que queda para la lista.
+fn ficha(frame: &mut Frame, area: Rect, app: &mut App) -> Rect {
+    if !app.ficha {
+        return area;
+    }
+    let i = app.seleccion().selected().unwrap_or(0);
+    let lineas = if app.vista == Vista::Clientes {
+        app.datos.clientes.lista().and_then(|l| l.get(i)).map(ficha_cliente)
+    } else {
+        app.datos.articulos.lista().and_then(|l| l.get(i)).map(ficha_articulo)
+    };
+    let Some(lineas) = lineas else { return area };
+    let alto = u16::try_from(alto_envuelto(&lineas, area.width) + 1).unwrap_or(u16::MAX);
+    let [lista, panel] =
+        Layout::vertical([Constraint::Min(4), Constraint::Length(alto.min(area.height * 2 / 3))])
+            .spacing(1)
+            .areas(area);
+    panel_desplazable(frame, panel, app, "Detalle", lineas);
+    lista
+}
+
+fn ficha_cliente(c: &Cliente) -> Vec<Line<'static>> {
+    let campos = [
+        ("ID", c.id.to_string()),
+        ("ID fiscal", o_guion(&c.id_fiscal.as_ref().map(|f| &f.valor))),
+        ("Teléfono", o_guion(&c.telefono)),
+        ("Correo", o_guion(&c.email)),
+        ("Moneda", o_guion(&c.moneda.as_ref().map(|m| format!("{m:?}")))),
+    ];
+    campos_de(&c.nombre, campos, &c.extra)
+}
+
+fn ficha_articulo(a: &Articulo) -> Vec<Line<'static>> {
+    let campos = [
+        ("ID", a.id.to_string()),
+        ("Clave", o_guion(&a.clave)),
+        ("Precio lista", o_guion(&a.precio_lista)),
+        ("Existencia", o_guion(&a.existencia)),
+    ];
+    campos_de(&a.nombre, campos, &a.extra)
+}
+
+fn campos_de<const N: usize>(
+    nombre: &str,
+    campos: [(&str, String); N],
+    extra: &Extra,
+) -> Vec<Line<'static>> {
+    let extra = extra.iter().map(|(k, v)| {
+        (k.as_str(), v.as_str().map_or_else(|| v.to_string(), str::to_string))
+    });
+    let campos = campos.into_iter().chain(extra);
+    let campos = campos.map(|(k, v)| Line::from(vec![format!("{k:<14}").dim(), v.into()]));
+    std::iter::once(Line::from(nombre.to_string()).bold()).chain(campos).collect()
+}
+
+fn o_guion(valor: &Option<impl ToString>) -> String {
+    valor.as_ref().map_or_else(|| "—".into(), ToString::to_string)
 }
 
 /// Tabla con la selección de la vista actual.
@@ -471,7 +559,9 @@ pub(super) fn alto_envuelto(lineas: &[Line], ancho: u16) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use iskandar_core::{Disposition, EsquemaModule, EstadoConexion};
+    use iskandar_core::{
+        ClientesModule, Disposition, EsquemaModule, EstadoConexion, InventarioModule,
+    };
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -533,6 +623,42 @@ mod tests {
         a.recibir(0, Respuesta::Columnas("CLIENTES".into(), Demo.columnas("CLIENTES").await.map_err(|e| e.to_string())));
         let p = pantalla(&mut a, 80, 24);
         assert!(p.contains("CLIENTES (2 columnas)") && p.contains("VARCHAR(200)"), "{p}");
+    }
+
+    #[tokio::test]
+    async fn el_detalle_muestra_lo_que_la_lista_corta() {
+        let auditoria = || async { Ok(reporte(Disposition::Informational).await) };
+        let mut a = app(Vista::Clientes);
+        a.recibir(0, Respuesta::Auditoria(auditoria().await));
+        let mut clientes = Demo.listar(Default::default()).await.unwrap();
+        let (nombre, correo) = ("Comercializadora de Ferretería y Pinturas", "compras@ferreteria.example.com");
+        clientes[1].nombre = nombre.into();
+        clientes[1].email = Some(correo.into());
+        a.recibir(0, Respuesta::Clientes("".into(), Ok(clientes)));
+        pulsar(&mut a, "j");
+        let p = pantalla(&mut a, 80, 24);
+        assert!(!p.contains(correo) && p.contains("Enter Detalle") && p.contains("q Salir"), "{p}");
+        pulsar(&mut a, "\n");
+        let p = pantalla(&mut a, 80, 24);
+        for t in [nombre, correo, "Refaccionaria", "Esc Cerrar detalle"] {
+            assert!(p.contains(t), "falta {t} en:\n{p}");
+        }
+        for (ancho, alto) in [(1, 1), (5, 3), (20, 6), (100, 28)] {
+            pantalla(&mut a, ancho, alto);
+        }
+    }
+
+    #[tokio::test]
+    async fn existencia_solo_aparece_si_hay_datos() {
+        let mut a = app(Vista::Articulos);
+        a.recibir(0, Respuesta::Auditoria(Ok(reporte(Disposition::Informational).await)));
+        let mut articulos = Demo.articulos(Default::default()).await.unwrap();
+        articulos.iter_mut().for_each(|x| x.existencia = None);
+        a.recibir(0, Respuesta::Articulos("".into(), Ok(articulos.clone())));
+        assert!(!pantalla(&mut a, 80, 24).contains("Existencia"));
+        articulos[0].existencia = Some(7.into());
+        a.recibir(0, Respuesta::Articulos("".into(), Ok(articulos)));
+        assert!(pantalla(&mut a, 80, 24).contains("Existencia"));
     }
 
     /// Una terminal diminuta no debe causar un panic en ninguna vista.
