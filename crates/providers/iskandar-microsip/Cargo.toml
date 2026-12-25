@@ -24,4 +24,5 @@ tracing.workspace = true
 
 [dev-dependencies]
 encoding_rs.workspace = true
+rust_decimal.workspace = true
 serde_json.workspace = true
