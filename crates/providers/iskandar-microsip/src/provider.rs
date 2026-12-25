@@ -22,6 +22,7 @@ use crate::cxc::CxcMicrosip;
 use crate::dll::{FacturaParams, MicrosipDll, RenglonParams, RowReader};
 use crate::models::MicrosipConfig;
 use crate::security::SecurityMicrosip;
+use crate::texto::importe;
 
 const PAISES: &[Pais] = &[
     Pais::Mexico,
@@ -207,12 +208,6 @@ impl FacturasModule for FacturasMicrosip {
     }
 }
 
-/// Escala de los campos monetarios de DOCTOS_VE (NUMERIC almacenado como
-/// BIGINT). Verificado en vivo con `schema --muestra`: una factura con
-/// IMPORTE_NETO "150000" y TOTAL_IMPUESTOS "24000" — 24000/150000 = 16 %
-/// exacto, el IVA mexicano — solo cuadra con escala 2 (1500.00 / 240.00).
-const ESCALA_MONTOS: u32 = 2;
-
 fn map_factura_row(row: &RowReader) -> Result<Factura> {
     let docto_id = row.int_field("DOCTO_VE_ID")?;
     let cliente_id = row.int_field("CLIENTE_ID")?;
@@ -235,14 +230,8 @@ fn map_factura_row(row: &RowReader) -> Result<Factura> {
     })
 }
 
-/// Lee un campo monetario (almacenado sin punto decimal, p. ej. "150000"
-/// para $1,500.00) y aplica `ESCALA_MONTOS`.
 fn monto_field(row: &RowReader, campo: &str) -> Result<Decimal> {
-    let raw = row.str_field(campo)?;
-    let entero: i64 = raw.trim().parse().map_err(|_| {
-        IskandarError::Validation(format!("valor monetario no numérico en {campo}: {raw:?}"))
-    })?;
-    Ok(Decimal::new(entero, ESCALA_MONTOS))
+    importe(campo, &row.str_field(campo)?)
 }
 
 /// Lee un campo de fecha en el formato "DD/MM/AAAA" que devuelve la DLL

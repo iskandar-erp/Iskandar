@@ -10,9 +10,8 @@
 //!   de lista general y es estable entre instalaciones (a diferencia del id
 //!   numérico 42, que es local a esta base) — mismo patrón que
 //!   `ES_DIR_PPAL='S'` en clientes.rs: el filtro va en la cláusula ON.
-//! - `PRECIOS_ARTICULOS` estaba vacía (0 filas) al momento de escribir esto,
-//!   así que la escala del campo `PRECIO` (BIGINT) no pudo verificarse
-//!   empíricamente contra una fila real. Ver `ESCALA_PRECIOS` abajo.
+//! - `PRECIO` es NUMERIC(18,6) y la DLL lo entrega en pesos: ver
+//!   `texto::importe`.
 //!
 //! `clave`: confirmado que ARTICULOS no tiene ninguna columna de clave
 //! (41 columnas revisadas) — fuera de alcance.
@@ -48,25 +47,13 @@ pub struct ArticulosMicrosip {
     pub(crate) config: MicrosipConfig,
 }
 
-/// Escala del campo `PRECIO` de PRECIOS_ARTICULOS (BIGINT sin punto decimal).
-///
-/// SUPUESTO NO VERIFICADO: PRECIOS_ARTICULOS estaba vacía en 172.20.10.185
-/// al implementar este mapeo, así que no hay fila real contra la que
-/// comparar. escala=2 por analogía con los campos monetarios BIGINT de
-/// DOCTOS_VE (ESCALA_MONTOS en provider.rs), donde SÍ está confirmado en
-/// vivo (150000 = $1500.00, IVA 16% exacto). Es una constante separada
-/// a propósito — precios y montos de factura son dominios distintos que
-/// podrían divergir. VALIDAR contra una fila cruda de PRECIOS_ARTICULOS
-/// en cuanto existan datos (deuda registrada en MEMORIA_AGENTES.md).
-const ESCALA_PRECIOS: u32 = 2;
-
 fn map_row(row: &RowReader) -> Result<Articulo> {
     let articulo_id = row.int_field("ARTICULO_ID")?;
     Ok(Articulo {
         id: EntidadId::Numerico(articulo_id as i64),
         nombre: row.str_field("NOMBRE")?,
         clave: None,
-        precio_lista: row.opt_dec("PRECIO", ESCALA_PRECIOS),
+        precio_lista: row.opt_importe("PRECIO")?,
         existencia: None,
         extra: Default::default(),
     })

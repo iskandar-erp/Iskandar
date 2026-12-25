@@ -26,7 +26,7 @@ use iskandar_core::{IskandarError, Result};
 use libloading::{Library, Symbol};
 use rust_decimal::Decimal;
 
-use crate::texto::decodificar;
+use crate::texto::{decodificar, importe};
 
 /// Código de error nativo de la API (0 = sin error).
 pub type ErrCode = i32;
@@ -368,17 +368,11 @@ impl RowReader {
         Ok(val)
     }
 
-    /// Lee un campo monetario/decimal almacenado sin punto (p. ej. "150000"
-    /// con `escala=2` → 1500.00), como usan los campos BIGINT de Microsip
-    /// (montos en DOCTOS_VE, PRECIO en PRECIOS_ARTICULOS, etc.).
-    ///
-    /// Retorna `None` si el campo está vacío/ausente (p. ej. lado derecho
-    /// de un LEFT JOIN sin fila) o si el valor no es un entero parseable —
-    /// nunca produce `0` como sustituto de "sin dato".
-    pub fn opt_dec(&self, name: &str, escala: u32) -> Option<Decimal> {
-        self.opt_str(name)
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .map(|entero| Decimal::new(entero, escala))
+    /// Lee un importe. `None` si está vacío o no se pudo leer (p. ej. el lado
+    /// derecho de un LEFT JOIN sin fila), nunca `0`. Un texto que no es un
+    /// importe es error.
+    pub fn opt_importe(&self, name: &str) -> iskandar_core::Result<Option<Decimal>> {
+        self.opt_str(name).map(|s| importe(name, &s)).transpose()
     }
 }
 

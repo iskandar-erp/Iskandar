@@ -2,6 +2,8 @@
 //! está guardado en la base.
 
 use encoding_rs::WINDOWS_1252;
+use iskandar_core::{IskandarError, Result};
+use rust_decimal::Decimal;
 
 /// Decodifica un buffer de la DLL hasta su primer NUL (o completo si no hay).
 ///
@@ -18,6 +20,25 @@ pub(crate) fn decodificar(buf: &[u8]) -> String {
             .0
             .into_owned(),
     }
+}
+
+/// Interpreta un importe tal como lo entrega la DLL: en pesos, con punto y
+/// sin ceros finales ("350", "17.9"). No lleva ninguna escala, sin importar
+/// que Firebird lo guarde como NUMERIC(18,2) o NUMERIC(18,6).
+///
+/// Verificado el 2026-12-24 con una base de pruebas, comparando el texto de la
+/// DLL con los valores guardados en PRECIOS_ARTICULOS y DOCTOS_VE.
+///
+/// Se devuelve con 2 decimales como mínimo. Un texto que no se entiende es
+/// error: tomarlo por "sin dato" ocultaría un importe que sí existe.
+pub(crate) fn importe(campo: &str, texto: &str) -> Result<Decimal> {
+    let mut valor: Decimal = texto.trim().parse().map_err(|_| {
+        IskandarError::Validation(format!("importe no numérico en {campo}: {texto:?}"))
+    })?;
+    if valor.scale() < 2 {
+        valor.rescale(2);
+    }
+    Ok(valor)
 }
 
 /// Expresión SQL para buscar en `columna` con `CONTAINING` sin distinguir
@@ -42,7 +63,31 @@ pub(crate) fn sql_sin_acentos(columna: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::decodificar;
+    use super::{decodificar, importe};
+
+    /// Textos reales de la DLL. Antes se dividían entre 100 y los que llevan
+    /// punto se perdían.
+    #[test]
+    fn los_importes_llegan_en_pesos() {
+        for (texto, esperado) in [
+            ("350", "350.00"),
+            ("17.9", "17.90"),
+            ("2613.75", "2613.75"),
+            ("66.123456", "66.123456"),
+            ("-10.5", "-10.50"),
+            ("0", "0.00"),
+        ] {
+            assert_eq!(importe("PRECIO", texto).unwrap().to_string(), esperado);
+        }
+    }
+
+    #[test]
+    fn un_importe_que_no_se_entiende_es_error() {
+        for texto in ["", "17,9", "1,700.00", "1.700,00", "$350", "<error>"] {
+            let e = importe("PRECIO", texto).unwrap_err().to_string();
+            assert!(e.contains("PRECIO"), "{texto}: {e}");
+        }
+    }
 
     #[test]
     fn decodifica_windows_1252() {
