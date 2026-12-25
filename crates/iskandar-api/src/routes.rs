@@ -12,13 +12,20 @@ use axum::{Json, Router};
 use serde_json::json;
 
 use iskandar_core::models::*;
-use iskandar_core::{ERPClient, ERPProvider, IskandarError};
+use iskandar_core::{
+    AuditReport, Columna, ERPClient, ERPProvider, EstadoConexion, IskandarError,
+};
+
+/// Ajuste que el servidor aplica a cada reporte de auditoría antes de
+/// entregarlo (el CLI lo usa para marcar los waivers vigentes).
+type AjusteReporte = Box<dyn Fn(&mut AuditReport) + Send + Sync>;
 
 /// Estado compartido del servidor: providers activos por nombre y el token
 /// que autoriza las rutas `/api/*`. `/health` queda fuera de la protección.
 pub struct ApiState {
     providers: HashMap<String, Arc<dyn ERPProvider>>,
     api_token: String,
+    ajuste_reporte: Option<AjusteReporte>,
 }
 
 impl ApiState {
@@ -26,7 +33,16 @@ impl ApiState {
         Self {
             providers,
             api_token,
+            ajuste_reporte: None,
         }
+    }
+
+    pub fn con_ajuste_de_reporte(
+        mut self,
+        ajuste: impl Fn(&mut AuditReport) + Send + Sync + 'static,
+    ) -> Self {
+        self.ajuste_reporte = Some(Box::new(ajuste));
+        self
     }
 
     fn client(&self, nombre: &str) -> Result<ERPClient, ApiError> {
@@ -41,6 +57,10 @@ impl ApiState {
 pub fn router(state: Arc<ApiState>) -> Router {
     let api_routes = Router::new()
         .route("/api/providers", get(listar_providers))
+        .route("/api/{provider}/conexion", get(probar_conexion))
+        .route("/api/{provider}/auditoria", get(auditar))
+        .route("/api/{provider}/esquema", get(listar_tablas))
+        .route("/api/{provider}/esquema/{tabla}", get(describir_tabla))
         .route("/api/{provider}/clientes", get(listar_clientes))
         .route("/api/{provider}/clientes/{id}", get(obtener_cliente))
         .route("/api/{provider}/facturas", post(crear_factura))
@@ -111,6 +131,46 @@ async fn listar_providers(State(state): State<Arc<ApiState>>) -> impl IntoRespon
         })
         .collect();
     Json(info)
+}
+
+async fn probar_conexion(
+    State(state): State<Arc<ApiState>>,
+    Path(provider): Path<String>,
+) -> Result<Json<EstadoConexion>, ApiError> {
+    let client = state.client(&provider)?;
+    Ok(Json(EstadoConexion::probar(client.provider()).await))
+}
+
+async fn auditar(
+    State(state): State<Arc<ApiState>>,
+    Path(provider): Path<String>,
+) -> Result<Json<AuditReport>, ApiError> {
+    let client = state.client(&provider)?;
+    let mut reporte = client
+        .security()?
+        .security_audit()
+        .await
+        .map_err(|e| IskandarError::Connection(e.to_string()))?;
+    if let Some(ajuste) = &state.ajuste_reporte {
+        ajuste(&mut reporte);
+    }
+    Ok(Json(reporte))
+}
+
+async fn listar_tablas(
+    State(state): State<Arc<ApiState>>,
+    Path(provider): Path<String>,
+) -> Result<Json<Vec<String>>, ApiError> {
+    let client = state.client(&provider)?;
+    Ok(Json(client.esquema()?.tablas().await?))
+}
+
+async fn describir_tabla(
+    State(state): State<Arc<ApiState>>,
+    Path((provider, tabla)): Path<(String, String)>,
+) -> Result<Json<Vec<Columna>>, ApiError> {
+    let client = state.client(&provider)?;
+    Ok(Json(client.esquema()?.columnas(&tabla).await?))
 }
 
 async fn listar_clientes(

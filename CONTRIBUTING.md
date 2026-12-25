@@ -40,6 +40,8 @@ pub trait ERPProvider: Send + Sync {
     fn compras(&self) -> Option<&dyn ComprasModule> { None }
     fn cxc(&self) -> Option<&dyn CxcModule> { None }
     fn contabilidad(&self) -> Option<&dyn ContabilidadModule> { None }
+    fn security(&self) -> Option<&dyn SecurityAudit> { None }
+    fn esquema(&self) -> Option<&dyn EsquemaModule> { None }
 }
 ```
 

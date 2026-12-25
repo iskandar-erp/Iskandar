@@ -10,6 +10,9 @@
 
 pub mod models;
 
+#[cfg(any(windows, test))]
+mod texto;
+
 #[cfg(windows)]
 pub mod dll;
 #[cfg(windows)]
@@ -25,4 +28,4 @@ pub mod security;
 
 pub use models::MicrosipConfig;
 #[cfg(windows)]
-pub use provider::{CampoSchema, MicrosipProvider};
+pub use provider::MicrosipProvider;

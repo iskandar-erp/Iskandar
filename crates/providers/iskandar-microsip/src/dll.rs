@@ -26,6 +26,8 @@ use iskandar_core::{IskandarError, Result};
 use libloading::{Library, Symbol};
 use rust_decimal::Decimal;
 
+use crate::texto::{decodificar, importe};
+
 /// Código de error nativo de la API (0 = sin error).
 pub type ErrCode = i32;
 
@@ -341,10 +343,7 @@ impl RowReader {
                 message: format!("error leyendo campo '{name}'"),
             });
         }
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        // La DLL puede devolver Windows-1252 en mensajes de error;
-        // los datos de usuario suelen ser ASCII/UTF-8.
-        Ok(String::from_utf8_lossy(&buf[..end]).trim().to_owned())
+        Ok(decodificar(&buf).trim().to_owned())
     }
 
     /// Lee un campo de texto; retorna `None` si está vacío o hay error.
@@ -369,17 +368,11 @@ impl RowReader {
         Ok(val)
     }
 
-    /// Lee un campo monetario/decimal almacenado sin punto (p. ej. "150000"
-    /// con `escala=2` → 1500.00), como usan los campos BIGINT de Microsip
-    /// (montos en DOCTOS_VE, PRECIO en PRECIOS_ARTICULOS, etc.).
-    ///
-    /// Retorna `None` si el campo está vacío/ausente (p. ej. lado derecho
-    /// de un LEFT JOIN sin fila) o si el valor no es un entero parseable —
-    /// nunca produce `0` como sustituto de "sin dato".
-    pub fn opt_dec(&self, name: &str, escala: u32) -> Option<Decimal> {
-        self.opt_str(name)
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .map(|entero| Decimal::new(entero, escala))
+    /// Lee un importe. `None` si está vacío o no se pudo leer (p. ej. el lado
+    /// derecho de un LEFT JOIN sin fila), nunca `0`. Un texto que no es un
+    /// importe es error.
+    pub fn opt_importe(&self, name: &str) -> iskandar_core::Result<Option<Decimal>> {
+        self.opt_str(name).map(|s| importe(name, &s)).transpose()
     }
 }
 
@@ -388,11 +381,7 @@ impl RowReader {
 /// Vive DENTRO del mismo `Mutex` que ya serializa todo acceso a la dll —
 /// no necesita sincronización propia.
 ///
-/// Los flags de compatibilidad son SEPARADOS por módulo a propósito
-/// (decisión confirmada con el supervisor): `ChecaCompatibilidadVentas` y
-/// `ChecaCompatibilidadCxc` son chequeos distintos que gatean módulos
-/// distintos — un solo flag compartido saltaría el chequeo de uno de los
-/// dos si el otro ya corrió. `pl_handle`, en cambio, SÍ se comparte entre
+/// `pl_handle` se comparte entre
 /// ambos módulos: es un objeto de la Api básica (`NewPL`/`PLSetParamValue`
 /// /`PLClear` en `ApiMspBasicaExt.pas`), no específico de Ventas ni de
 /// Cxc, y el `Mutex` serializa todo acceso a la dll así que no hay riesgo
@@ -400,17 +389,11 @@ impl RowReader {
 /// contaminación cruzada de parámetros entre una factura y un crédito.
 #[derive(Default)]
 struct MicrosipState {
-    /// `true` una vez que `ChecaCompatibilidadVentas` corrió con éxito.
-    /// Según el ejemplo de inicialización oficial ("Pasos para registrar
-    /// facturas", Api - Servicios Ventas - Refer.md), este chequeo (que
-    /// requiere abrir una conexión aparte a Metadatos.fdb) es parte de la
-    /// inicialización DEL PROGRAMA, no de cada factura — se hace una sola
-    /// vez por proceso. `veSetErrorHandling`/`SetReglasVentas` en cambio
-    /// se reinvocan en cada llamada porque son baratos e idempotentes.
-    compatibilidad_ventas_checada: bool,
-    /// Igual que `compatibilidad_ventas_checada` pero para
-    /// `ChecaCompatibilidadCxc` (módulo Cxc, gated una sola vez por
-    /// proceso independientemente del flag de Ventas).
+    /// Conexión del módulo de Ventas, abierta con la primera factura y
+    /// reutilizada en las siguientes (ver [`MicrosipDll::conexion_ventas`]).
+    ventas: Option<DbHandle>,
+    /// `true` una vez que `ChecaCompatibilidadCxc` corrió con éxito; se
+    /// hace una sola vez por proceso.
     compatibilidad_cxc_checada: bool,
     /// Handle de la lista de parámetros, creado una sola vez con `NewPL`
     /// y reutilizado (`PLClear` + `PLSetParamValue`) en cada factura o
@@ -694,7 +677,7 @@ impl MicrosipDll {
         // Preparar CStrings de parámetros antes del bloque unsafe.
         let c_params: Vec<(CString, CString)> = params
             .iter()
-            .map(|(n, v)| Ok((cstring(n)?, cstring(v)?)))
+            .map(|(n, v)| Ok((cstring(n)?, cstring_ansi(v)?)))
             .collect::<Result<_>>()?;
 
         // SAFETY: todas las firmas validadas contra ApiMspBasicaExt.cs.
@@ -734,10 +717,8 @@ impl MicrosipDll {
     }
 
     /// Ejecuta el flujo completo de alta de una factura bajo UN SOLO
-    /// guard del `Mutex`: conecta a la empresa, inicializa el módulo de
-    /// Ventas (una sola vez por proceso lo que requiere Metadatos, cada
-    /// vez lo demás), registra encabezado + renglones, aplica, y regresa
-    /// el `DOCTO_VE_ID` real.
+    /// guard del `Mutex`: toma la conexión de Ventas, registra encabezado +
+    /// renglones, aplica, y regresa el `DOCTO_VE_ID` real.
     ///
     /// Cualquier falla en cualquier paso desde `NuevaFactura` en adelante
     /// dispara `AbortaDoctoVentas` antes de propagar el error original —
@@ -757,11 +738,6 @@ impl MicrosipDll {
     ) -> Result<i32> {
         let mut guard = self.guard()?;
 
-        let ve_set_error_handling: Symbol<FnVeSetErrorHandling> =
-            self.symbol(b"veSetErrorHandling\0")?;
-        let set_db_ventas: Symbol<FnSetDbVentas> = self.symbol(b"SetDBVentas\0")?;
-        let checa_compat: Symbol<FnChecaCompatibilidadVentas> =
-            self.symbol(b"ChecaCompatibilidadVentas\0")?;
         let set_reglas_ventas: Symbol<FnSetReglasVentas> = self.symbol(b"SetReglasVentas\0")?;
         let nueva_factura: Symbol<FnNuevaFactura> = self.symbol(b"NuevaFactura\0")?;
         let dir_cliente_factura: Symbol<FnDirClienteFactura> =
@@ -776,43 +752,13 @@ impl MicrosipDll {
         let pl_set_param: Symbol<FnPlSetParamValue> = self.symbol(b"PLSetParamValue\0")?;
         let pl_clear: Symbol<FnPlClear> = self.symbol(b"PLClear\0")?;
 
-        // Conexión a la empresa: una nueva conexión por-llamada, mismo
-        // patrón que connect()/query() ya usan para lecturas.
-        let empresa = self.connect_internal(db_path, usuario, password)?;
+        self.conexion_ventas(&mut guard, db_path, usuario, password, metadatos_path)?;
 
         let resultado: Result<i32> = (|| -> Result<i32> {
             // SAFETY: todas las firmas contrastadas contra
             // ApiMspVentasExt.pas/.cs y ApiMspBasicaExt.pas (ver arriba).
             // Los CStrings viven durante todo este bloque.
             unsafe {
-                tracing::debug!("veSetErrorHandling(0, 0)");
-                ve_set_error_handling(0, 0);
-
-                tracing::debug!("SetDBVentas(db={})", empresa.db);
-                self.check_ventas(set_db_ventas(empresa.db))?;
-
-                if !guard.compatibilidad_ventas_checada {
-                    match metadatos_path {
-                        Some(meta_path) => {
-                            tracing::debug!("ChecaCompatibilidadVentas vía {meta_path}");
-                            let meta = self.connect_internal(meta_path, usuario, password)?;
-                            let check_rc = checa_compat(meta.db);
-                            // Desconectar Metadatos pase lo que pase — ya
-                            // no se necesita más allá de este chequeo.
-                            self.disconnect_internal(meta).ok();
-                            self.check_ventas(check_rc)?;
-                            guard.compatibilidad_ventas_checada = true;
-                        }
-                        None => {
-                            tracing::warn!(
-                                "MicrosipConfig.metadatos_path no configurado: se omite \
-                                 ChecaCompatibilidadVentas (recomendado por la doc oficial, \
-                                 no obligatorio para registrar documentos)"
-                            );
-                        }
-                    }
-                }
-
                 tracing::debug!(
                     "SetReglasVentas({}, {})",
                     reglas_ventas.0,
@@ -947,17 +893,81 @@ impl MicrosipDll {
             unsafe { aborta_doc() };
         }
 
-        // Cerramos la conexión de empresa pase lo que pase; ignoramos el
-        // error de desconexión para no enmascarar el error original de
-        // `resultado` (que ya tiene prioridad).
-        self.disconnect_internal(empresa).ok();
-
         resultado
     }
 
+    /// Deja lista la conexión del módulo de Ventas: reutiliza la que ya está
+    /// abierta o, si no hay o se perdió, abre una y se la da a la DLL.
+    ///
+    /// No se cierra después de cada factura, ni siquiera si falla. Con una
+    /// conexión por factura solo funcionaba la primera de cada proceso; las
+    /// demás fallaban en `SetDBVentas` con el código 3 ("usuario no autorizado
+    /// en alguna sucursal"). Verificado en vivo el 2026-12-25: con la conexión
+    /// reutilizada, dos facturas seguidas en el mismo proceso. Sin probar: qué
+    /// pasa al reconectar después de una caída.
+    fn conexion_ventas(
+        &self,
+        estado: &mut MicrosipState,
+        db_path: &str,
+        usuario: &str,
+        password: &str,
+        metadatos_path: Option<&str>,
+    ) -> Result<()> {
+        let set_error_handling: Symbol<FnVeSetErrorHandling> =
+            self.symbol(b"veSetErrorHandling\0")?;
+        let set_db_ventas: Symbol<FnSetDbVentas> = self.symbol(b"SetDBVentas\0")?;
+        let checa_compat: Symbol<FnChecaCompatibilidadVentas> =
+            self.symbol(b"ChecaCompatibilidadVentas\0")?;
+        let db_connected: Symbol<FnDbConnected> = self.symbol(b"DBConnected\0")?;
+
+        if let Some(abierta) = estado.ventas {
+            // SAFETY: firma según ApiMspBasicaExt.cs; el handle sigue vivo
+            // porque solo se cierra aquí abajo o en Drop.
+            if unsafe { db_connected(abierta.db) } == 1 {
+                tracing::debug!("se reutiliza la conexión de Ventas, db={}", abierta.db);
+                return Ok(());
+            }
+            tracing::warn!("se perdió la conexión de Ventas; se abre otra");
+            estado.ventas = None;
+            self.disconnect_internal(abierta).ok();
+        }
+
+        let empresa = self.connect_internal(db_path, usuario, password)?;
+        let iniciar = || -> Result<()> {
+            // SAFETY: firmas contrastadas contra ApiMspVentasExt.pas/.cs.
+            unsafe {
+                tracing::debug!("veSetErrorHandling(0, 0)");
+                set_error_handling(0, 0);
+                tracing::debug!("SetDBVentas(db={})", empresa.db);
+                self.check_ventas(set_db_ventas(empresa.db))?;
+            }
+            let Some(meta_path) = metadatos_path else {
+                tracing::warn!(
+                    "MicrosipConfig.metadatos_path no configurado: se omite \
+                     ChecaCompatibilidadVentas (recomendado por la doc oficial, \
+                     no obligatorio para registrar documentos)"
+                );
+                return Ok(());
+            };
+            tracing::debug!("ChecaCompatibilidadVentas vía {meta_path}");
+            let meta = self.connect_internal(meta_path, usuario, password)?;
+            // SAFETY: firma contrastada contra ApiMspVentasExt.pas/.cs. El
+            // mensaje se lee antes de desconectar, que podría cambiarlo.
+            let compatible = self.check_ventas(unsafe { checa_compat(meta.db) });
+            self.disconnect_internal(meta).ok();
+            compatible
+        };
+        if let Err(e) = iniciar() {
+            self.disconnect_internal(empresa).ok();
+            return Err(e);
+        }
+        estado.ventas = Some(empresa);
+        Ok(())
+    }
+
     /// Ejecuta el flujo completo de alta de un crédito de Cxc bajo UN SOLO
-    /// guard del `Mutex`, calcado 1:1 del patrón de [`Self::crear_factura`]:
-    /// conecta a la empresa, inicializa el módulo de Cxc (una sola vez por
+    /// guard del `Mutex`, parecido a [`Self::crear_factura`] pero
+    /// con una conexión por crédito: conecta a la empresa, inicializa el módulo de Cxc (una sola vez por
     /// proceso lo que requiere Metadatos, cada vez lo demás), registra
     /// encabezado + renglones, aplica, y regresa el `DOCTO_CC_ID` real.
     ///
@@ -971,8 +981,8 @@ impl MicrosipDll {
     /// persistente en el estado del `Mutex` (a diferencia de lo que
     /// sugiere el ejemplo de inicialización oficial del manual de Cxc,
     /// que la abre una sola vez para toda la vida del programa). Aquí se
-    /// abre POR-OPERACIÓN, igual que la conexión de Metadatos en
-    /// `crear_factura`: introducir un handle de vida-de-proceso en el
+    /// abre POR-OPERACIÓN, igual que la de Metadatos en
+    /// `conexion_ventas`: introducir un handle de vida-de-proceso en el
     /// Mutex agregaría lógica de reconexión/shutdown que hoy no existe en
     /// el codebase — superficie de bug nueva en un camino de escritura no
     /// validable contra prod.
@@ -1006,8 +1016,8 @@ impl MicrosipDll {
         let pl_set_param: Symbol<FnPlSetParamValue> = self.symbol(b"PLSetParamValue\0")?;
         let pl_clear: Symbol<FnPlClear> = self.symbol(b"PLClear\0")?;
 
-        // Conexión a la empresa: una nueva conexión por-llamada, mismo
-        // patrón que connect()/crear_factura() ya usan.
+        // Una conexión por llamada. Por lo visto en `conexion_ventas`,
+        // Cxc probablemente necesite reutilizarla; hoy no se puede probar.
         let empresa = self.connect_internal(db_path, usuario, password)?;
 
         // Conexión a Metadatos: se abre UNA vez aquí y sirve para DOS
@@ -1247,10 +1257,7 @@ impl MicrosipDll {
         // SAFETY: buffer de 1024 bytes válido durante la llamada.
         // La DLL escribe hasta el null-terminator; leemos hasta él abajo.
         unsafe { get_msg(buf.as_mut_ptr() as *mut c_char) };
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        // Nota: la DLL puede devolver Windows-1252; si aparecen acentos
-        // rotos, decodificar con encoding_rs en lugar de UTF-8.
-        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+        Some(decodificar(&buf))
     }
 
     /// Convierte un código de retorno de una función del módulo de
@@ -1275,8 +1282,7 @@ impl MicrosipDll {
         // SAFETY: buffer de 1024 bytes válido durante la llamada, mismo
         // patrón que last_error_message().
         unsafe { get_msg(buf.as_mut_ptr() as *mut c_char) };
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+        Some(decodificar(&buf))
     }
 
     /// Convierte un código de retorno de una función del módulo de Cxc en
@@ -1301,8 +1307,16 @@ impl MicrosipDll {
         // SAFETY: buffer de 1024 bytes válido durante la llamada, mismo
         // patrón que last_error_message()/ve_last_error_message().
         unsafe { get_msg(buf.as_mut_ptr() as *mut c_char) };
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+        Some(decodificar(&buf))
+    }
+}
+
+impl Drop for MicrosipDll {
+    fn drop(&mut self) {
+        let abierta = self.lock.get_mut().ok().and_then(|estado| estado.ventas.take());
+        if let Some(conexion) = abierta {
+            self.disconnect_internal(conexion).ok();
+        }
     }
 }
 

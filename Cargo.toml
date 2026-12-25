@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-alpha"
+version = "0.2.0-alpha"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/iskandar-erp/iskandar"
@@ -24,14 +24,19 @@ iskandar-microsip = { path = "crates/providers/iskandar-microsip" }
 async-trait = "0.1"
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 encoding_rs = "0.8"
+getrandom = "0.3"
 libloading = "0.8"
+ratatui = "0.30"
 rust_decimal = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
+# Sin TLS a propósito: se conecta por un túnel SSH (ver README).
+ureq = { version = "3", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

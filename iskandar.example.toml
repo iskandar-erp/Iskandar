@@ -15,6 +15,9 @@ dll_path = 'C:\Microsip\ApiMicrosip.dll'
 # (formato remoto: 'host:C:\ruta\EMPRESA.FDB')
 db_path = 'C:\Microsip datos\EMPRESA.FDB'
 usuario = "SYSDBA"
+# Contraseña de la base. También puede darse por la variable de entorno
+# ISKANDAR_MICROSIP_PASSWORD (con prioridad sobre este valor): así puedes
+# omitir esta línea y no dejar la contraseña en disco.
 password = "cambiame"
 # Base de Metadatos para ChecaCompatibilidad* (opcional)
 # metadatos_path = 'C:\Microsip datos\Metadatos.FDB'

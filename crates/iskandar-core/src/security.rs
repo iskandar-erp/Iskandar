@@ -37,9 +37,10 @@
 //! (porque es parte de `Remediation`), pero no hay persistencia de waivers
 //! todavía — en v1 todo hallazgo se re-verifica con `Reverify::ReRunCheck`.
 
+use std::borrow::Cow;
 use std::fmt;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Identificador estable de un tipo de hallazgo.
 ///
@@ -47,11 +48,20 @@ use serde::Serialize;
 /// El cliente dice "ya cerré el 3050", Iskandar vuelve a correr el audit, y
 /// compara por `FindingId` para confirmar que el hallazgo desapareció antes de
 /// habilitar `facturas` y compañía.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-pub struct FindingId(pub &'static str);
+///
+/// `Cow` porque los providers los declaran como constantes, pero un cliente
+/// remoto los recibe por JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FindingId(pub Cow<'static, str>);
+
+impl FindingId {
+    pub const fn new(id: &'static str) -> Self {
+        Self(Cow::Borrowed(id))
+    }
+}
 
 /// Qué tan grave es el hallazgo. No decide el gate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Severity {
     Info,
     Low,
@@ -61,7 +71,7 @@ pub enum Severity {
 }
 
 /// Qué hace Iskandar con el hallazgo. Ortogonal a la severidad.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Disposition {
     /// Conectarme a esto me vuelve superficie de ataque para mí y para todos
     /// mis otros tenants. Iskandar NO se conecta hasta que se remedie.
@@ -73,7 +83,7 @@ pub enum Disposition {
 
 /// La "otra solución": el mapa que Iskandar le da al dueño para cerrar el hoyo.
 /// Siempre apunta hacia afuera (remediar), nunca hacia adentro (explotar).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Remediation {
     /// Qué cerrar, en una línea.
     pub summary: String,
@@ -84,7 +94,7 @@ pub struct Remediation {
 }
 
 /// Método con el que Iskandar re-verifica una remediación.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reverify {
     /// Vuelve a correr el mismo check; el hallazgo debe desaparecer.
     ReRunCheck,
@@ -98,7 +108,7 @@ pub enum Reverify {
 }
 
 /// Un hallazgo de seguridad de un sistema auditado.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Finding {
     pub id: FindingId,
     pub title: String,
@@ -128,16 +138,16 @@ impl Finding {
 /// Registro de que el dueño aceptó el riesgo de un hallazgo `Informational`
 /// (persistido externamente, p. ej. `iskandar.waivers.toml` — ver
 /// `iskandar-cli`; este tipo solo carga el dato, no sabe leer archivos).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Waiver {
     pub granted_at: String,
     pub note: String,
 }
 
 /// El reporte completo de un audit contra un provider.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditReport {
-    pub provider: &'static str,
+    pub provider: Cow<'static, str>,
     pub findings: Vec<Finding>,
 }
 
@@ -146,10 +156,18 @@ impl AuditReport {
         self.findings.iter().filter(|f| f.is_blocking())
     }
 
+    /// Bloqueantes primero y luego por severidad descendente: el orden en
+    /// que a un operador le urge leerlos.
+    pub fn ordenados(&self) -> Vec<&Finding> {
+        let mut v: Vec<&Finding> = self.findings.iter().collect();
+        v.sort_by_key(|f| (!f.is_blocking(), std::cmp::Reverse(f.severity)));
+        v
+    }
+
     /// La pregunta que el core le hace al reporte antes de habilitar
     /// capacidades: ¿pasó el gate?
     pub fn gate(&self) -> GateOutcome {
-        let blockers: Vec<FindingId> = self.blockers().map(|f| f.id).collect();
+        let blockers: Vec<FindingId> = self.blockers().map(|f| f.id.clone()).collect();
         if blockers.is_empty() {
             GateOutcome::Clear
         } else {

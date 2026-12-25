@@ -36,7 +36,7 @@ use chrono::Local;
 use crate::dll::{AplicacionCreditoParams, CreditoParams, MicrosipDll, RowReader};
 use crate::models::MicrosipConfig;
 use crate::provider::{
-    dec_to_f64, dinero_a_dll, entidad_id_a_i32, extra_f64, extra_i64, run_blocking,
+    dec_to_f64, entidad_id_a_i32, extra_f64, extra_i64, run_blocking,
     valor_json_a_texto,
 };
 
@@ -180,16 +180,8 @@ fn mapear_nuevo_credito(credito: &NuevoCredito) -> Result<CreditoParams> {
 
     let extra = &credito.extra;
     let cobrador_id = extra_i64(extra, "CobradorId", DEFAULT_COBRADOR_ID)? as i32;
-    // Es dinero ("Importe de descuento por pronto pago", Refer.md L574),
-    // misma escala x100 que el resto de los montos — pero -1.0 (default,
-    // "automático") y 0.0 (override con CFDI de cobros activo) son
-    // sentinelas, no montos, y no deben escalarse.
-    let dscto_ppag_raw = extra_f64(extra, "DsctoPpag", DEFAULT_DSCTO_PPAG)?;
-    let dscto_ppag_default = if dscto_ppag_raw == DEFAULT_DSCTO_PPAG || dscto_ppag_raw == 0.0 {
-        dscto_ppag_raw
-    } else {
-        dinero_a_dll(dscto_ppag_raw)
-    };
+    // "Importe de descuento por pronto pago" (Refer.md L574).
+    let dscto_ppag_default = extra_f64(extra, "DsctoPpag", DEFAULT_DSCTO_PPAG)?;
 
     let lista_parametros = construir_lista_parametros(extra);
 
@@ -231,10 +223,8 @@ fn mapear_aplicacion(
         .folio_cargo
         .clone()
         .unwrap_or_else(|| DEFAULT_FOLIO_CARGO.to_string());
-    // Es dinero — misma escala x100 que PrecioUnitario en facturas
-    // (ver `dinero_a_dll` en provider.rs), no probada en vivo todavía para
-    // Cxc específicamente pero consistente con el resto de la Api.
-    let importe = dinero_a_dll(dec_to_f64("aplicaciones[].importe", aplicacion.importe)?);
+    // En pesos, como PrecioUnitario en facturas; sin probar en vivo en Cxc.
+    let importe = dec_to_f64("aplicaciones[].importe", aplicacion.importe)?;
 
     Ok(AplicacionCreditoParams {
         cargo_id,
@@ -253,4 +243,23 @@ fn construir_lista_parametros(extra: &Extra) -> Vec<(String, String)> {
         .iter()
         .filter_map(|clave| extra.get(*clave).map(|v| (clave.to_string(), valor_json_a_texto(v))))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn los_importes_de_un_credito_van_en_pesos() {
+        let c = serde_json::from_value(json!({
+            "concepto_id": 1,
+            "cliente_id": 2,
+            "aplicaciones": [{"cargo_id": 3, "importe": "19.99"}],
+            "extra": {"DsctoPpag": 1.5}
+        }));
+        let p = mapear_nuevo_credito(&c.unwrap()).unwrap();
+        assert_eq!((p.aplicaciones[0].importe, p.aplicaciones[0].dscto_ppag), (19.99, 1.5));
+    }
 }

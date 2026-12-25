@@ -62,4 +62,8 @@ impl ERPClient {
     pub fn security(&self) -> Result<&dyn crate::security::SecurityAudit> {
         self.modulo(self.provider.security(), "security")
     }
+
+    pub fn esquema(&self) -> Result<&dyn EsquemaModule> {
+        self.modulo(self.provider.esquema(), "esquema")
+    }
 }

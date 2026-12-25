@@ -19,8 +19,8 @@ pub use client::ERPClient;
 pub use config::ProviderConfig;
 pub use error::{IskandarError, Result};
 pub use provider::{
-    Capacidades, ClientesModule, ComprasModule, ContabilidadModule, CxcModule, ERPProvider,
-    FacturasModule, InventarioModule, PedidosModule,
+    Capacidades, ClientesModule, Columna, ComprasModule, Conexion, ContabilidadModule, CxcModule,
+    ERPProvider, EsquemaModule, EstadoConexion, FacturasModule, InventarioModule, PedidosModule,
 };
 pub use registry::{ProviderFactory, ProviderRegistry};
 pub use security::{
