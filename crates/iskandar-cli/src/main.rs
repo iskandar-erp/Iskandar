@@ -3,26 +3,53 @@
 //! ```text
 //! iskandar init --provider microsip --dll-path "C:\Microsip\ApiMicrosip.dll"
 //! iskandar serve --port 8080
-//! iskandar test --provider microsip
+//! iskandar test --provider microsip --json
 //! ```
+//!
+//! ## Contrato para scripts y agentes
+//!
+//! - El resultado va a stdout; los logs y los errores, a stderr. Con
+//!   `--json`, stdout trae un único documento JSON (en ASCII, con el resto
+//!   escapado como `\uXXXX`), o nada si el comando falló antes de tener un
+//!   resultado.
+//! - Código de salida: 0 = correcto, 1 = error (incluye argumentos
+//!   inválidos, conexión fallida en `test` y tabla inexistente en
+//!   `schema`), 2 = `audit` encontró
+//!   hallazgos bloqueantes.
+
+mod config;
+mod operaciones;
+mod salida;
 
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use serde::Deserialize;
+use serde::Serialize;
 use tracing_subscriber::EnvFilter;
 
 use iskandar_api::ApiState;
-use iskandar_core::{AuditReport, Finding, ProviderConfig, ProviderRegistry, Waiver};
+use iskandar_core::ProviderRegistry;
+
+use config::{aplicar_waivers, load_config, load_waivers};
+use operaciones::ConsultaEsquema;
+use salida::{formatear_conexion, formatear_esquema, formatear_reporte};
+
+/// La operación falló, o los argumentos son inválidos.
+const SALIDA_ERROR: u8 = 1;
+/// `audit` corrió bien y encontró hallazgos bloqueantes.
+const SALIDA_BLOQUEADO: u8 = 2;
 
 #[derive(Parser)]
 #[command(
     name = "iskandar",
     version,
-    about = "Integración open source de ERPs para América Latina"
+    about = "Integración open source de ERPs para América Latina",
+    after_help = "Códigos de salida: 0 = correcto, 1 = error, 2 = `audit` con hallazgos bloqueantes.\n\
+                  Con --json el resultado va a stdout; los logs y errores van a stderr."
 )]
 struct Cli {
     /// Archivo de configuración TOML.
@@ -43,11 +70,12 @@ enum Command {
         dll_path: Option<String>,
         #[arg(long, default_value = "SYSDBA")]
         usuario: String,
-        /// Password de la base de datos. Requerido: `init` ya no genera un
-        /// default inseguro (antes escribía la contraseña SYSDBA/masterkey
-        /// documentada de Firebird).
+        /// Password de la base de datos; se escribe en el archivo generado.
+        /// Si se omite, hay que darla por la variable de entorno
+        /// ISKANDAR_MICROSIP_PASSWORD (recomendado: no queda en disco ni en
+        /// el historial de la terminal) o agregarla al archivo.
         #[arg(long)]
-        password: String,
+        password: Option<String>,
     },
     /// Levanta el servidor HTTP con los providers configurados.
     Serve {
@@ -59,10 +87,14 @@ enum Command {
     Test {
         #[arg(long)]
         provider: String,
+        /// Imprime el resultado como JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Audita al sistema al que se conecta un provider (gate hacia
-    /// afuera, no una auditoría de Iskandar mismo). Exit code 1 si el
-    /// reporte queda `Blocked` (hay hallazgos bloqueantes), 0 si `Clear`.
+    /// afuera, no una auditoría de Iskandar mismo). Exit code 2 si el
+    /// reporte queda `Blocked` (hay hallazgos bloqueantes), 0 si `Clear`,
+    /// 1 si la auditoría no pudo correr.
     Audit {
         #[arg(long)]
         provider: String,
@@ -90,131 +122,86 @@ enum Command {
         /// que la DLL devuelve fechas/decimales antes de parsearlos.
         #[arg(long)]
         muestra: Option<u32>,
+        /// Imprime el resultado como JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct AppConfig {
-    #[serde(default)]
-    server: ServerConfig,
-    #[serde(default)]
-    providers: HashMap<String, ProviderConfig>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ServerConfig {
-    #[serde(default = "puerto_default")]
-    port: u16,
-    /// Token que deben presentar los clientes en `Authorization: Bearer
-    /// <token>`. También puede darse por la variable de entorno
-    /// `ISKANDAR_API_TOKEN` (tiene prioridad sobre este valor). El servidor
-    /// se niega a arrancar si no hay token por ninguna de las dos vías.
-    #[serde(default)]
-    token: Option<String>,
-}
-
-impl Default for ServerConfig {
-    fn default() -> Self {
-        Self {
-            port: puerto_default(),
-            token: None,
-        }
-    }
-}
-
-fn puerto_default() -> u16 {
-    8080
-}
-
-/// Un waiver persistido: el dueño acepta el riesgo de un hallazgo
-/// `Disposition::Informational` específico. Vive en `iskandar.waivers.toml`
-/// (junto al archivo de config), NO en `iskandar.toml` — es estado de
-/// decisión con timestamp, no configuración de despliegue; mezclarlo
-/// invitaría a que un `iskandar init` o una edición de la config lo pisen.
-#[derive(Debug, Clone, Deserialize)]
-struct WaiverEntry {
-    provider: String,
-    finding_id: String,
-    granted_at: String,
-    note: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct WaiversFile {
-    #[serde(default, rename = "waiver")]
-    waivers: Vec<WaiverEntry>,
-}
-
-fn waivers_path(config_path: &Path) -> PathBuf {
-    config_path.with_file_name("iskandar.waivers.toml")
-}
-
-/// Carga `iskandar.waivers.toml` si existe; ausencia del archivo NO es
-/// error (ningún waiver otorgado todavía es el estado normal).
-fn load_waivers(config_path: &Path) -> Result<Vec<WaiverEntry>, Box<dyn Error>> {
-    let path = waivers_path(config_path);
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| format!("no se pudo leer '{}': {e}", path.display()))?;
-    let file: WaiversFile = toml::from_str(&raw)?;
-    Ok(file.waivers)
-}
-
-/// Marca en el reporte los hallazgos que tienen un waiver vigente.
-///
-/// Un waiver que apunta a un hallazgo `Blocking` se ignora con una
-/// advertencia en vez de aplicarse. La invariante real ("un Blocking nunca
-/// se salta con firma") ya está garantizada por el tipo — `Finding::
-/// is_blocking()`/`AuditReport::gate()` no consultan `waived` en absoluto,
-/// así que un waiver aquí no podría des-bloquear nada aunque quisiéramos —
-/// pero avisamos para que el operador no piense que su waiver tuvo efecto
-/// en silencio.
-fn aplicar_waivers(report: &mut AuditReport, waivers: &[WaiverEntry]) {
-    for finding in &mut report.findings {
-        let Some(w) = waivers
-            .iter()
-            .find(|w| w.provider == report.provider && w.finding_id == finding.id.0)
-        else {
-            continue;
-        };
-        if finding.is_blocking() {
-            tracing::warn!(
-                provider = %report.provider,
-                finding = %finding.id.0,
-                "hay un waiver para un hallazgo BLOQUEANTE — se ignora, un Blocking nunca se \
-                 salta con firma"
-            );
-            continue;
-        }
-        finding.waived = Some(Waiver {
-            granted_at: w.granted_at.clone(),
-            note: w.note.clone(),
-        });
-    }
-}
-
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+async fn main() -> ExitCode {
+    // stdout es solo para resultados: un log ahí invalidaría el `--json`.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
 
-    let cli = Cli::parse();
-    match cli.command {
-        Command::Init { provider, dll_path, usuario, password } => {
-            init(&cli.config, &provider, dll_path.as_deref(), &usuario, &password)
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            // clap sale con 2 ante argumentos inválidos, que aquí significa
+            // "auditoría bloqueada". `--help` y `--version` siguen en 0.
+            let _ = e.print();
+            return if e.use_stderr() { SALIDA_ERROR.into() } else { ExitCode::SUCCESS };
         }
-        Command::Serve { port } => serve(&cli.config, port).await,
-        Command::Test { provider } => test(&cli.config, &provider).await,
-        Command::Audit { provider, json } => audit(&cli.config, &provider, json).await,
-        Command::Schema { provider, tabla, valores, muestra } => {
-            schema(&cli.config, &provider, tabla.as_deref(), valores.as_deref(), muestra).await
+    };
+
+    match ejecutar(cli).await {
+        Ok(codigo) => codigo,
+        Err(e) => {
+            // Varios errores del core ya empiezan con "error de ...".
+            let mensaje = e.to_string();
+            let prefijo = if mensaje.starts_with("error") { "" } else { "error: " };
+            eprintln!("{prefijo}{mensaje}");
+            SALIDA_ERROR.into()
         }
     }
+}
+
+async fn ejecutar(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
+    let config = &cli.config;
+    match cli.command {
+        Command::Init { provider, dll_path, usuario, password } => {
+            init(config, &provider, dll_path.as_deref(), &usuario, password.as_deref())?;
+        }
+        Command::Serve { port } => serve(config, port).await?,
+        Command::Test { provider, json } => {
+            let estado = operaciones::probar(&build_registry(), config, &provider).await?;
+            imprimir(&estado, json, formatear_conexion)?;
+            if !estado.conexion.ok {
+                return Ok(SALIDA_ERROR.into());
+            }
+        }
+        Command::Audit { provider, json } => {
+            let reporte = operaciones::auditar(&build_registry(), config, &provider).await?;
+            imprimir(&reporte, json, formatear_reporte)?;
+            if !reporte.gate().is_clear() {
+                return Ok(SALIDA_BLOQUEADO.into());
+            }
+        }
+        Command::Schema { provider, tabla, valores, muestra, json } => {
+            let consulta = ConsultaEsquema::new(tabla, valores, muestra);
+            let esquema = operaciones::esquema(config, &provider, consulta).await?;
+            imprimir(&esquema, json, formatear_esquema)?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Escribe un resultado en stdout, como JSON o con su formato de texto.
+fn imprimir<T: Serialize>(
+    resultado: &T,
+    json: bool,
+    texto: fn(&T) -> String,
+) -> Result<(), Box<dyn Error>> {
+    if json {
+        println!("{}", salida::json_ascii(resultado)?);
+    } else {
+        print!("{}", texto(resultado));
+    }
+    Ok(())
 }
 
 /// Providers compilados en este binario.
@@ -229,12 +216,6 @@ fn build_registry() -> ProviderRegistry {
     registry
 }
 
-fn load_config(path: &Path) -> Result<AppConfig, Box<dyn Error>> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("no se pudo leer '{}': {e}", path.display()))?;
-    Ok(toml::from_str(&raw)?)
-}
-
 /// Escapa un valor para insertarlo en un TOML basic string (comillas dobles).
 fn toml_escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
@@ -245,7 +226,7 @@ fn init(
     provider: &str,
     dll_path: Option<&str>,
     usuario: &str,
-    password: &str,
+    password: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
     if path.exists() {
         return Err(format!(
@@ -256,7 +237,11 @@ fn init(
     }
     let dll = dll_path.unwrap_or(r"C:\Microsip\ApiMicrosip.dll");
     let usuario = toml_escape(usuario);
-    let password = toml_escape(password);
+    let password = match password {
+        Some(p) => format!("password = \"{}\"", toml_escape(p)),
+        // Sin default inseguro: sin contraseña, el provider no arranca.
+        None => "# password = \"...\"".to_string(),
+    };
     let contents = format!(
         r#"# Configuración de Iskandar — generada por `iskandar init`
 [server]
@@ -270,7 +255,9 @@ port = 8080
 dll_path = '{dll}'
 db_path = 'C:\Microsip datos\EMPRESA.FDB'
 usuario = "{usuario}"
-password = "{password}"
+# Contraseña de la base: aquí o por la variable de entorno
+# ISKANDAR_MICROSIP_PASSWORD (tiene prioridad y no la deja en disco).
+{password}
 existencias_negativas = true
 validar_precio_minimo = false
 "#
@@ -358,204 +345,4 @@ async fn serve(config_path: &Path, port: Option<u16>) -> Result<(), Box<dyn Erro
     tracing::info!("Iskandar escuchando en http://0.0.0.0:{port}");
     axum::serve(listener, app).await?;
     Ok(())
-}
-
-async fn schema(
-    config_path: &Path,
-    provider_name: &str,
-    tabla: Option<&str>,
-    valores: Option<&str>,
-    muestra: Option<u32>,
-) -> Result<(), Box<dyn Error>> {
-    #[cfg(not(windows))]
-    {
-        let _ = (config_path, provider_name, tabla, valores, muestra);
-        return Err("el subcomando schema solo está disponible en Windows (requiere ApiMicrosip.dll)".into());
-    }
-
-    #[cfg(windows)]
-    {
-        let config = load_config(config_path)?;
-        let provider_config = config.providers.get(provider_name).ok_or_else(|| {
-            format!(
-                "no hay sección [providers.{provider_name}] en '{}'",
-                config_path.display()
-            )
-        })?;
-
-        if provider_name != "microsip" {
-            return Err(format!("schema solo soporta el provider 'microsip' por ahora (recibido: '{provider_name}')").into());
-        }
-
-        let microsip_config = provider_config.typed::<iskandar_microsip::MicrosipConfig>()?;
-        let provider = iskandar_microsip::MicrosipProvider::new(microsip_config)?;
-
-        match tabla {
-            None => {
-                let tablas = provider.listar_tablas().await?;
-                println!("{} tablas encontradas:\n", tablas.len());
-                for t in &tablas {
-                    println!("  {t}");
-                }
-            }
-            Some(nombre_tabla) if valores.is_some() => {
-                let campo = valores.unwrap();
-                let vals = provider.valores_distintos(nombre_tabla, campo).await?;
-                println!(
-                    "Valores distintos de {}.{} ({}):\n",
-                    nombre_tabla.to_uppercase(),
-                    campo.to_uppercase(),
-                    vals.len()
-                );
-                for v in &vals {
-                    println!("  {v:?}");
-                }
-            }
-            Some(nombre_tabla) if muestra.is_some() => {
-                let limite = muestra.unwrap();
-                let filas = provider.muestra_tabla(nombre_tabla, limite).await?;
-                println!("{} fila(s) de muestra de {}:\n", filas.len(), nombre_tabla.to_uppercase());
-                for (i, fila) in filas.iter().enumerate() {
-                    println!("--- fila {} ---", i + 1);
-                    for (campo, valor) in fila {
-                        println!("  {campo:<30} {valor:?}");
-                    }
-                    println!();
-                }
-            }
-            Some(nombre_tabla) => {
-                let campos = provider.describir_tabla(nombre_tabla).await?;
-                if campos.is_empty() {
-                    println!("La tabla '{nombre_tabla}' no existe o no tiene columnas.");
-                    return Ok(());
-                }
-                println!("Tabla: {}\n", nombre_tabla.to_uppercase());
-                println!("  {:<35} {}", "CAMPO", "TIPO");
-                println!("  {}", "-".repeat(55));
-                for c in &campos {
-                    println!("  {:<35} {}", c.nombre, c.tipo);
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-async fn test(config_path: &Path, provider_name: &str) -> Result<(), Box<dyn Error>> {
-    let config = load_config(config_path)?;
-    let provider_config = config.providers.get(provider_name).ok_or_else(|| {
-        format!(
-            "no hay sección [providers.{provider_name}] en '{}'",
-            config_path.display()
-        )
-    })?;
-
-    let registry = build_registry();
-    let provider = registry.create(provider_name, provider_config)?;
-
-    println!("provider:    {} v{}", provider.name(), provider.version());
-    println!(
-        "capacidades: {}",
-        serde_json::to_string(&provider.capacidades())?
-    );
-
-    print!("conexión:    ");
-    match provider.probar_conexion().await {
-        Ok(()) => println!("OK"),
-        Err(e) => {
-            println!("FALLÓ — {e}");
-            return Err(e.into());
-        }
-    }
-    Ok(())
-}
-
-/// `iskandar audit --provider <nombre> [--json]`.
-///
-/// Corre el gate hacia afuera bajo demanda (fuera del boot de `serve`).
-/// Exit code: 0 si el reporte queda `Clear`, 1 si queda `Blocked` (hallazgos
-/// bloqueantes) o si el audit mismo no pudo correr.
-async fn audit(config_path: &Path, provider_name: &str, json: bool) -> Result<(), Box<dyn Error>> {
-    let config = load_config(config_path)?;
-    let provider_config = config.providers.get(provider_name).ok_or_else(|| {
-        format!(
-            "no hay sección [providers.{provider_name}] en '{}'",
-            config_path.display()
-        )
-    })?;
-
-    let registry = build_registry();
-    let provider = registry.create(provider_name, provider_config)?;
-
-    let security = provider.security().ok_or_else(|| {
-        format!(
-            "el provider '{provider_name}' no implementa auditoría de seguridad \
-             (SecurityAudit) — no hay nada que auditar"
-        )
-    })?;
-
-    let mut report = security.security_audit().await?;
-    aplicar_waivers(&mut report, &load_waivers(config_path)?);
-
-    if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        println!("{}", formatear_reporte(&report));
-    }
-
-    if !report.gate().is_clear() {
-        std::process::exit(1);
-    }
-    Ok(())
-}
-
-/// Formato legible del reporte, agrupado por severidad (más grave primero)
-/// y con la remediación completa de cada hallazgo. Usado tanto por
-/// `iskandar audit` (stdout) como por el gate de `serve` (stderr).
-fn formatear_reporte(report: &AuditReport) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::new();
-    let _ = writeln!(out, "provider:  {}", report.provider);
-    let _ = writeln!(out, "hallazgos: {}", report.findings.len());
-    let _ = writeln!(out);
-
-    if report.findings.is_empty() {
-        let _ = writeln!(out, "(sin hallazgos)");
-    }
-
-    // Bloqueantes primero, luego por severidad descendente — es el orden
-    // en que a un operador le urge leerlos.
-    let mut ordenados: Vec<&Finding> = report.findings.iter().collect();
-    ordenados.sort_by_key(|f| (!f.is_blocking(), std::cmp::Reverse(f.severity)));
-
-    for f in ordenados {
-        let disp = if f.is_blocking() { "BLOCKING" } else { "informational" };
-        let _ = writeln!(out, "[{:?} / {disp}] {} ({})", f.severity, f.title, f.id.0);
-        let _ = writeln!(out, "  {}", f.detail);
-        if let Some(ev) = &f.evidence {
-            let _ = writeln!(out, "  evidencia: {ev}");
-        }
-        if let Some(w) = &f.waived {
-            let _ = writeln!(out, "  WAIVER otorgado {} — {}", w.granted_at, w.note);
-        }
-        let _ = writeln!(out, "  remediación: {}", f.remediation.summary);
-        for (i, paso) in f.remediation.steps.iter().enumerate() {
-            let _ = writeln!(out, "    {}. {paso}", i + 1);
-        }
-        let _ = writeln!(out, "  re-verificación: {:?}", f.remediation.reverify);
-        let _ = writeln!(out);
-    }
-
-    match report.gate() {
-        iskandar_core::GateOutcome::Clear => {
-            let _ = writeln!(out, "gate: CLEAR");
-        }
-        iskandar_core::GateOutcome::Blocked { blockers } => {
-            let ids: Vec<&str> = blockers.iter().map(|b| b.0).collect();
-            let _ = writeln!(out, "gate: BLOCKED — bloqueantes: {ids:?}");
-        }
-    }
-
-    out
 }

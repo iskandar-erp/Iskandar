@@ -11,8 +11,8 @@
 //! - `F-MSIP-FACTORY-CREDS-CONFIG`: chequeo estático, señal débil
 //!   complementaria. Si la config LOCAL de Iskandar también usa
 //!   `SYSDBA`/`masterkey`, se informa (no bloquea) — es una pista, no una
-//!   prueba: Firebird trunca la contraseña de SYSDBA a los primeros 8
-//!   caracteres, así que comparar el string completo es débil por diseño;
+//!   prueba: con Legacy_Auth, Firebird solo usa los primeros 8 caracteres
+//!   de la contraseña, así que comparar el string completo es débil por diseño;
 //!   la señal fuerte es el probe activo de arriba.
 //!
 //! ## Explícitamente fuera de alcance v1
@@ -140,13 +140,23 @@ fn finding_factory_creds_active(db_path: &str) -> Finding {
                 "Detener temporalmente el acceso de red al servicio de Firebird si es \
                  posible mientras se hace el cambio."
                     .into(),
-                "Cambiar la contraseña de SYSDBA con `gsec` (o el Server Manager de \
-                 Firebird) por una contraseña fuerte — recordar que Firebird trunca la \
-                 contraseña de SYSDBA a los primeros 8 caracteres, así que los primeros \
-                 8 caracteres por sí solos deben ser suficientemente fuertes."
+                "Identificar qué otros sistemas entran a ese servidor como SYSDBA: la \
+                 contraseña es de todo el servidor Firebird, no de una sola base, y al \
+                 cambiarla dejarán de conectarse hasta que se actualicen."
                     .into(),
-                "Actualizar `[providers.microsip].password` en la configuración de \
-                 Iskandar con la nueva contraseña."
+                "Cambiar la contraseña de SYSDBA por una fuerte. En Firebird 3 o \
+                 posterior, conectado con `isql` como SYSDBA: `ALTER USER SYSDBA SET \
+                 PASSWORD '<nueva>';` (si `UserManager` en firebird.conf lista varios \
+                 plugins, repetirlo con `USING PLUGIN <plugin>` para cada uno). En \
+                 versiones anteriores, usar `gsec`."
+                    .into(),
+                "Si el servidor usa autenticación heredada (Legacy_Auth, la de las versiones \
+                 anteriores a Firebird 3), solo cuentan los primeros 8 caracteres: deben ser fuertes \
+                 por sí solos."
+                    .into(),
+                "Actualizar la contraseña que usa Iskandar: la variable de entorno \
+                 ISKANDAR_MICROSIP_PASSWORD si está definida (tiene prioridad) o \
+                 `[providers.microsip].password` en la configuración."
                     .into(),
                 "Volver a correr `iskandar audit --provider microsip` y confirmar que \
                  este hallazgo desaparece."
@@ -167,8 +177,8 @@ fn finding_factory_creds_config() -> Finding {
         title: "La configuración local de Iskandar también usa la pareja de fábrica".into(),
         detail: "`[providers.microsip].usuario`/`password` en la configuración de Iskandar \
                  coinciden con la pareja de fábrica SYSDBA/masterkey. Esto es una señal \
-                 débil (Firebird trunca la contraseña de SYSDBA a 8 caracteres, así que \
-                 esta comparación literal no prueba nada sobre el Firebird de destino), \
+                 débil (es una comparación literal de la configuración: no prueba nada \
+                 sobre el Firebird de destino), \
                  pero indica que Iskandar mismo no está usando una credencial dedicada."
             .into(),
         severity: Severity::High,
@@ -180,7 +190,7 @@ fn finding_factory_creds_config() -> Finding {
                  los permisos que necesita."
                     .into(),
                 "Actualizar `[providers.microsip].usuario`/`password` en la configuración \
-                 de Iskandar."
+                 de Iskandar (o ISKANDAR_MICROSIP_PASSWORD, que tiene prioridad)."
                     .into(),
             ],
             reverify: Reverify::ReRunCheck,

@@ -25,14 +25,27 @@ Iskandar es un framework en Rust que expone ERPs heredados como APIs REST modern
 Se compila a un binario único, sin dependencias: lo descargas y corre junto al ERP. Sin Python, sin runtime, sin virtualenv.
 
 ```rust
-use iskandar::ERPClient;
+use iskandar_core::models::{NuevaFactura, Renglon};
+use iskandar_core::ERPClient;
 
-let erp = ERPClient::new("microsip", &config)?;
+let provider = registry.create("microsip", &config)?;
+let erp = ERPClient::new(provider);
 
 let factura = erp.facturas()?.crear(NuevaFactura {
-    cliente_id: 1042,
-    renglones: vec![Renglon { articulo_id: 88, unidades: 3.0, precio: 450.00 }],
-})?;
+    cliente_id: 1042.into(),
+    renglones: vec![Renglon {
+        articulo_id: 88.into(),
+        unidades: 3.into(),
+        precio_unitario: None, // lo decide el ERP
+        descuento_pctje: None,
+        notas: None,
+    }],
+    fecha: None, // hoy
+    folio: None, // folio automático
+    moneda: None,
+    descripcion: None,
+    extra: Default::default(),
+}).await?;
 ```
 
 Una interfaz. Cualquier ERP.
@@ -91,7 +104,7 @@ La contribución más valiosa ahora mismo es **un nuevo provider**. Si tienes ac
 
 ## Estado
 
-`0.1.0-alpha` — Provider de Microsip en desarrollo activo.
+`0.2.0-alpha` — Provider de Microsip en desarrollo activo.
 
 No es production-ready. La arquitectura se está definiendo. Este es el momento correcto para influir en el diseño.
 
