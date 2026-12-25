@@ -104,7 +104,23 @@ Códigos de salida: `0` correcto, `1` error, `2` la auditoría encontró hallazg
 
 El provider de Microsip solo corre en Windows, pero puedes usarlo desde macOS o Linux: Iskandar corre en Windows junto a la DLL y tú te conectas con `--url`.
 
-En Windows, con `ISKANDAR_API_TOKEN` definido con un valor largo y aleatorio:
+Lo más corto es `iskandar remoto`, que necesita el servidor OpenSSH activo en Windows. Describe el equipo una vez en `~/.config/iskandar/remotos.toml`:
+
+```toml
+[win]
+host = "192.168.1.65"
+usuario = "usuario de Windows"
+ejecutable = 'C:\Iskandar\iskandar.exe'
+config = 'C:\Iskandar\iskandar.toml'
+```
+
+```bash
+iskandar remoto win
+```
+
+Pide en tu equipo la contraseña de la base, arranca el servidor en Windows con un token de un solo uso y abre la TUI por SSH. Al salir, el servidor termina. La contraseña y el token no se escriben en ningún disco. Deja `password` fuera del `iskandar.toml` de Windows.
+
+Para scripts, o para dejar el servidor corriendo, hazlo por pasos. En Windows, con `ISKANDAR_API_TOKEN` definido con un valor largo y aleatorio:
 
 ```powershell
 iskandar serve

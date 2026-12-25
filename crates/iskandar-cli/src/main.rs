@@ -5,6 +5,7 @@
 //! iskandar serve --port 8080
 //! iskandar test --provider microsip --json
 //! iskandar tui --url http://127.0.0.1:8080
+//! iskandar remoto win
 //! ```
 //!
 //! ## Contrato para scripts y agentes
@@ -22,6 +23,7 @@ mod cliente;
 mod config;
 mod demo;
 mod operaciones;
+mod remoto;
 mod salida;
 mod secretos;
 mod tui;
@@ -119,6 +121,17 @@ enum Command {
         #[arg(long, conflicts_with = "url")]
         demo: bool,
     },
+    /// Abre la TUI de otro equipo por SSH, sin dejar nada en él.
+    ///
+    /// Pide la contraseña de la base, arranca allá el servidor y lo cierra
+    /// al salir. Los equipos se definen en ~/.config/iskandar/remotos.toml.
+    Remoto {
+        /// Nombre del equipo en remotos.toml.
+        nombre: String,
+        /// Vista inicial.
+        #[arg(long, value_enum, default_value_t)]
+        vista: tui::Vista,
+    },
     /// Prueba la conexión de un provider configurado.
     Test {
         #[arg(long)]
@@ -178,7 +191,7 @@ async fn main() -> ExitCode {
 
     // stdout es solo para resultados: un log ahí invalidaría el `--json`. En
     // la TUI no hay logs: se dibujarían encima de la pantalla.
-    if !matches!(cli.command, None | Some(Command::Tui { .. })) {
+    if !matches!(cli.command, None | Some(Command::Tui { .. } | Command::Remoto { .. })) {
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
             .with_env_filter(
@@ -214,7 +227,9 @@ async fn ejecutar(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
         }
     };
     let remoto = match (&cli.url, &command) {
-        (_, Command::Init { .. } | Command::Serve { .. }) | (None, _) => None,
+        (_, Command::Init { .. } | Command::Serve { .. } | Command::Remoto { .. }) | (None, _) => {
+            None
+        }
         (Some(url), _) => Some(conectar(url)?),
     };
     match command {
@@ -225,18 +240,26 @@ async fn ejecutar(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             serve(config, host, port, secretos_stdin).await?
         },
         Command::Tui { provider, vista, demo } => {
-            if !hay_terminal() {
-                return Err("la TUI necesita una terminal interactiva; para scripts y agentes usa \
-                            test, audit o schema con --json"
-                    .into());
-            }
+            exigir_terminal()?;
             let (api, avisos) = match remoto {
                 Some(api) => (api, Vec::new()),
                 None => api_local(config, demo)?,
             };
-            tui::ejecutar(api, provider, vista, avisos).await?;
+            tui::ejecutar(api, None, provider, vista, avisos).await?;
             // Sin esto, el runtime esperaría a que termine cualquier consulta
             // en curso (hasta un minuto) antes de devolver la terminal.
+            std::process::exit(0);
+        }
+        Command::Remoto { nombre, vista } => {
+            exigir_terminal()?;
+            let (sesion, api, avisos) = remoto::cargar(&nombre)?.conectar(&nombre)?;
+            let origen = Some(format!("{nombre} (SSH)"));
+            let resultado = tui::ejecutar(api, origen, None, vista, avisos.clone()).await;
+            drop(sesion);
+            // Sin providers la TUI no abre, y el motivo está en los avisos.
+            resultado.map_err(|e| {
+                avisos.iter().fold(e.to_string(), |m, aviso| format!("{m}\n{aviso}"))
+            })?;
             std::process::exit(0);
         }
         Command::Test { provider, json } => {
@@ -275,6 +298,15 @@ async fn ejecutar(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
 
 fn hay_terminal() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+fn exigir_terminal() -> Result<(), Box<dyn Error>> {
+    match hay_terminal() {
+        true => Ok(()),
+        false => Err("la TUI necesita una terminal interactiva; para scripts y agentes usa test, \
+                      audit o schema con --json"
+            .into()),
+    }
 }
 
 fn conectar(url: &str) -> Result<ClienteApi, Box<dyn Error>> {

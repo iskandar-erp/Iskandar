@@ -19,6 +19,7 @@ async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
+getrandom.workspace = true
 ratatui.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true

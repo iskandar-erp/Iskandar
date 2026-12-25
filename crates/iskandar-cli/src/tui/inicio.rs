@@ -266,15 +266,19 @@ fn resumen(app: &App, ancho: u16, con_modulos: bool) -> Vec<Line<'static>> {
         }
     }
 
-    let url = match app.origen.starts_with("http") {
-        true => format!(" --url {}", app.origen),
-        false => String::new(),
+    // Con `iskandar remoto` el servidor solo existe para esta sesión.
+    let url = match app.origen.as_str() {
+        "local" => Some(String::new()),
+        o if o.starts_with("http") => Some(format!(" --url {o}")),
+        _ => None,
     };
-    l.extend([
-        regla(ancho),
-        titulo("SCRIPTS Y AGENTES"),
-        Line::from(format!("iskandar test --provider {} --json{url}", provider.name)),
-    ]);
+    if let Some(url) = url {
+        l.extend([
+            regla(ancho),
+            titulo("SCRIPTS Y AGENTES"),
+            Line::from(format!("iskandar test --provider {} --json{url}", provider.name)),
+        ]);
+    }
     if !app.avisos.is_empty() {
         l.extend([regla(ancho), titulo("PROVIDERS NO DISPONIBLES")]);
         l.extend(app.avisos.iter().map(|a| Line::from(a.clone()).yellow()));

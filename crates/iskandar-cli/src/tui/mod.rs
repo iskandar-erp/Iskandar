@@ -14,6 +14,7 @@ mod inicio;
 use std::error::Error;
 use std::time::Duration;
 
+use ratatui::backend::Backend;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use tokio::sync::mpsc;
 
@@ -28,8 +29,10 @@ enum Mensaje {
     Api(u64, Respuesta),
 }
 
+/// `origen` reemplaza en pantalla a la dirección de la API.
 pub async fn ejecutar(
     api: ClienteApi,
+    origen: Option<String>,
     provider: Option<String>,
     vista: Vista,
     avisos: Vec<String>,
@@ -38,10 +41,15 @@ pub async fn ejecutar(
     // como cualquier otro error del CLI.
     let mut providers = api.providers().await?;
     providers.sort_by(|a, b| a.name.cmp(&b.name));
-    let app = App::new(api.origen().into(), api.sin_cifrar(), providers, provider, vista, avisos)?;
+    let origen = origen.unwrap_or_else(|| api.origen().into());
+    let app = App::new(origen, api.sin_cifrar(), providers, provider, vista, avisos)?;
 
     let mut terminal = ratatui::try_init()?;
-    let resultado = ciclo(&mut terminal, api, app).await;
+    // No todas las terminales entregan limpia la pantalla alterna.
+    let resultado = match terminal.backend_mut().clear() {
+        Ok(()) => ciclo(&mut terminal, api, app).await,
+        Err(e) => Err(e.into()),
+    };
     ratatui::restore();
     resultado
 }
