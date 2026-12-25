@@ -37,8 +37,8 @@ use rust_decimal::Decimal;
 use crate::dll::{AplicacionCreditoParams, CreditoParams, MicrosipDll, RowReader};
 use crate::models::MicrosipConfig;
 use crate::provider::{
-    cobro_a_dll, dinero_a_dll, entidad_id_a_i32, extra_dec, extra_i32, lista_de_parametros,
-    o_automatico, run_blocking, validar_claves,
+    cobro_a_dll, entidad_id_a_i32, extra_dec, extra_i32, lista_de_parametros, o_automatico,
+    run_blocking, validar_claves,
 };
 
 pub struct CxcMicrosip {
@@ -196,7 +196,7 @@ fn mapear_nuevo_credito(credito: &NuevoCredito) -> Result<CreditoParams> {
     let dscto_ppag_default = o_automatico(
         "DsctoPpag",
         extra_dec(extra, "DsctoPpag", DEFAULT_DSCTO_PPAG)?,
-        dinero_a_dll,
+        cobro_a_dll,
     )?;
 
     let lista_parametros = lista_de_parametros(extra, CLAVES_LISTA_PARAMETROS)?;
@@ -313,6 +313,13 @@ mod tests {
         assert!(rechaza(abono("19.999")).contains("importe"));
         let p = mapear_nuevo_credito(&abono("19.990")).unwrap();
         assert_eq!(p.aplicaciones[0].importe, 1999.0);
+
+        let m = rechaza(credito(7, json!({"DsctoPpag": 1.135})));
+        assert!(m.contains("DsctoPpag") && m.contains("1.135"), "{m}");
+        for (dscto, esperado) in [("1.130", 113.0), ("-1", -1.0), ("-1.00", -1.0)] {
+            let p = mapear_nuevo_credito(&credito(7, json!({"DsctoPpag": dscto}))).unwrap();
+            assert_eq!(p.aplicaciones[0].dscto_ppag, esperado);
+        }
     }
 
     #[test]

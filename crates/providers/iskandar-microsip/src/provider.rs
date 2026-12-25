@@ -280,7 +280,7 @@ const DEFAULT_ORDEN_COMPRA: &str = "";
 /// SUPUESTO NO VERIFICADO: la doc no da default; 0.0 es el único valor
 /// que no dispara los errores 13/15 ("artículo de fletes/otros cargos no
 /// está definido en las preferencias de la empresa"). Son montos de
-/// dinero — pasan por `dinero_a_dll` en `mapear_nueva_factura`.
+/// dinero — pasan por `cobro_a_dll` en `mapear_nueva_factura`.
 const DEFAULT_FLETES: Decimal = Decimal::ZERO;
 const DEFAULT_OTROS_CARGOS: Decimal = Decimal::ZERO;
 /// -1 = según las políticas de comisión de vendedores. Documentado
@@ -392,8 +392,8 @@ fn mapear_nueva_factura(factura: &NuevaFactura) -> Result<FacturaParams> {
     )?;
     let orden_compra = extra_string(extra, "OrdenCompra", DEFAULT_ORDEN_COMPRA)?;
     // Fletes/OtrosCargos son dinero (el default 0.0 no cambia al escalar).
-    let fletes = dinero_a_dll("Fletes", extra_dec(extra, "Fletes", DEFAULT_FLETES)?)?;
-    let otros_cargos = dinero_a_dll(
+    let fletes = cobro_a_dll("Fletes", extra_dec(extra, "Fletes", DEFAULT_FLETES)?)?;
+    let otros_cargos = cobro_a_dll(
         "OtrosCargos",
         extra_dec(extra, "OtrosCargos", DEFAULT_OTROS_CARGOS)?,
     )?;
@@ -558,8 +558,9 @@ pub(crate) fn dinero_a_dll(campo: &str, pesos: Decimal) -> Result<f64> {
     dec_to_f64(campo, escalado)
 }
 
-/// Como [`dinero_a_dll`], para lo que se cobra o se abona: una fracción de
-/// centavo no se puede pagar. Los precios sí pueden llevar más decimales.
+/// Como [`dinero_a_dll`], para lo que se cobra, se abona o se descuenta: una
+/// fracción de centavo no se puede pagar. Solo los precios pueden llevar más
+/// decimales.
 pub(crate) fn cobro_a_dll(campo: &str, pesos: Decimal) -> Result<f64> {
     if pesos.normalize().scale() > 2 {
         return Err(IskandarError::Validation(format!(
@@ -988,10 +989,16 @@ mod tests {
     /// La regla no alcanza a los precios.
     #[test]
     fn no_se_cobran_fracciones_de_centavo() {
-        let m = rechaza(factura(json!({"ImporteCobro": 100.005})));
-        assert!(m.contains("ImporteCobro"), "{m}");
-        let p = mapear_nueva_factura(&factura(json!({"ImporteCobro": "100.500"}))).unwrap();
-        assert_eq!(p.importe_cobro, 10050.0);
+        for clave in ["ImporteCobro", "Fletes", "OtrosCargos"] {
+            let m = rechaza(factura(json!({"ImporteCobro": -1, clave: 100.005})));
+            assert!(m.contains(clave) && m.contains("100.005"), "{m}");
+        }
+        let exacto = json!({"ImporteCobro": "100.500", "Fletes": "1.130", "OtrosCargos": 2.5});
+        let p = mapear_nueva_factura(&factura(exacto)).unwrap();
+        assert_eq!(
+            (p.importe_cobro, p.fletes, p.otros_cargos),
+            (10050.0, 113.0, 250.0)
+        );
 
         let p = mapear_nueva_factura(&con_precio("0.1234")).unwrap();
         assert_eq!(p.renglones[0].precio_unitario, 12.34);
