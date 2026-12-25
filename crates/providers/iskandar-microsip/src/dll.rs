@@ -902,9 +902,9 @@ impl MicrosipDll {
     /// No se cierra después de cada factura, ni siquiera si falla. Con una
     /// conexión por factura solo funcionaba la primera de cada proceso; las
     /// demás fallaban en `SetDBVentas` con el código 3 ("usuario no autorizado
-    /// en alguna sucursal"). HIPÓTESIS SIN VERIFICAR en vivo: el módulo no
-    /// admite cambiar de conexión. El ejemplo oficial también lo inicializa
-    /// una sola vez por programa.
+    /// en alguna sucursal"). Verificado en vivo el 2026-12-25: con la conexión
+    /// reutilizada, dos facturas seguidas en el mismo proceso. Sin probar: qué
+    /// pasa al reconectar después de una caída.
     fn conexion_ventas(
         &self,
         estado: &mut MicrosipState,
@@ -1016,8 +1016,8 @@ impl MicrosipDll {
         let pl_set_param: Symbol<FnPlSetParamValue> = self.symbol(b"PLSetParamValue\0")?;
         let pl_clear: Symbol<FnPlClear> = self.symbol(b"PLClear\0")?;
 
-        // Una conexión por llamada. Si se confirma lo de `conexion_ventas`,
-        // Cxc probablemente necesite lo mismo; hoy no se puede probar.
+        // Una conexión por llamada. Por lo visto en `conexion_ventas`,
+        // Cxc probablemente necesite reutilizarla; hoy no se puede probar.
         let empresa = self.connect_internal(db_path, usuario, password)?;
 
         // Conexión a Metadatos: se abre UNA vez aquí y sirve para DOS
