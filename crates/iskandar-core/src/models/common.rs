@@ -142,6 +142,41 @@ pub fn ventana(limite: Option<u32>, pagina: Option<u32>) -> Result<(u32, u64)> {
     }
 }
 
+/// Deja un texto en minúsculas y sin acentos, para comparar nombres: en un
+/// mismo catálogo hay "Jiménez" y "JIMENEZ". La ñ también queda como n.
+pub fn minusculas_sin_acentos(texto: &str) -> String {
+    texto
+        .to_lowercase()
+        .chars()
+        .filter_map(|c| match c {
+            'á' | 'à' | 'â' | 'ã' | 'ä' => Some('a'),
+            'é' | 'è' | 'ê' | 'ë' => Some('e'),
+            'í' | 'ì' | 'î' | 'ï' => Some('i'),
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => Some('o'),
+            'ú' | 'ù' | 'û' | 'ü' => Some('u'),
+            'ñ' => Some('n'),
+            'ç' => Some('c'),
+            // El acento como carácter aparte, que es otra forma de escribir "é".
+            '\u{300}'..='\u{36f}' => None,
+            _ => Some(c),
+        })
+        .collect()
+}
+
+/// Quita los guiones y espacios de un identificador fiscal, para compararlo:
+/// cada quien los captura distinto. Un texto con solo separadores se queda
+/// igual, porque vacío coincidiría con todos.
+pub fn sin_separadores(id_fiscal: &str) -> String {
+    let limpio: String = id_fiscal
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .collect();
+    if limpio.is_empty() {
+        return id_fiscal.to_string();
+    }
+    limpio
+}
+
 /// Campos específicos del ERP que no mapean al modelo universal.
 pub type Extra = serde_json::Map<String, serde_json::Value>;
 
@@ -158,6 +193,22 @@ mod tests {
             18446744060824649730
         );
         assert!(ventana(None, Some(0)).is_err());
+    }
+
+    #[test]
+    fn los_nombres_se_comparan_sin_mayusculas_ni_acentos() {
+        for nombre in ["Jiménez", "JIMÉNEZ", "jimenez", "Jime\u{301}nez"] {
+            assert_eq!(minusculas_sin_acentos(nombre), "jimenez");
+        }
+        assert_eq!(minusculas_sin_acentos("ÑANDÚ 3/4”"), "nandu 3/4”");
+    }
+
+    #[test]
+    fn el_identificador_fiscal_se_compara_sin_separadores() {
+        for rfc in ["XAXX010101000", "XAXX-010101-000", " XAXX 010101 000"] {
+            assert_eq!(sin_separadores(rfc), "XAXX010101000");
+        }
+        assert_eq!(sin_separadores(" - "), " - ");
     }
 
     /// Ignorarlo dejaría que el ERP pusiera otro precio.

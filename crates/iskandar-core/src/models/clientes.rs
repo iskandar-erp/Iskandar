@@ -30,7 +30,9 @@ pub struct NuevoCliente {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FiltroClientes {
-    /// Búsqueda libre sobre nombre / identificador fiscal.
+    /// Búsqueda libre sobre nombre / identificador fiscal, sin distinguir
+    /// mayúsculas ni acentos. El identificador se compara sin guiones ni
+    /// espacios.
     pub texto: Option<String>,
     pub limite: Option<u32>,
     /// A partir de 1; `None` = la primera.

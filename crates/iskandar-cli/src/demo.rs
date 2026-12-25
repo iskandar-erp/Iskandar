@@ -12,12 +12,13 @@ use rust_decimal::Decimal;
 
 pub struct Demo;
 
+/// Nombre y RFC, capturado de las tres formas que hay en un catálogo real.
 const CLIENTES: &[(&str, &str)] = &[
     ("Abarrotes La Esperanza", "XAXX010101000"),
-    ("Ferretería El Tornillo", "XAXX010101000"),
+    ("Ferretería El Tornillo", "XAXX-010101-000"),
     ("Ferretería Peña e Hijos", "XAXX010101000"),
     ("Papelería Núñez", "XAXX010101000"),
-    ("Refaccionaria del Norte", "XAXX010101000"),
+    ("Refaccionaria del Norte", "XEXX 010101 000"),
 ];
 
 /// Nombre y precio de lista en centavos.
@@ -64,13 +65,13 @@ impl ERPProvider for Demo {
 
 fn filtrar<T>(
     todos: impl Iterator<Item = T>,
-    nombre: impl Fn(&T) -> &str,
+    coincide: impl Fn(&T, &str) -> bool,
     texto: Option<String>,
     (limite, saltar): (u32, u64),
 ) -> Vec<T> {
-    let texto = texto.unwrap_or_default().to_lowercase();
+    let texto = minusculas_sin_acentos(&texto.unwrap_or_default());
     todos
-        .filter(|x| nombre(x).to_lowercase().contains(&texto))
+        .filter(|x| coincide(x, &texto))
         .skip(usize::try_from(saltar).unwrap_or(usize::MAX))
         .take(limite as usize)
         .collect()
@@ -88,8 +89,16 @@ impl ClientesModule for Demo {
             moneda: Some(Moneda::MXN),
             extra: Default::default(),
         });
+        let coincide = |c: &Cliente, texto: &str| {
+            let rfc = c
+                .id_fiscal
+                .as_ref()
+                .map(|r| minusculas_sin_acentos(&r.valor));
+            minusculas_sin_acentos(&c.nombre).contains(texto)
+                || rfc.is_some_and(|r| sin_separadores(&r).contains(&sin_separadores(texto)))
+        };
         let ventana = ventana(filtro.limite, filtro.pagina)?;
-        Ok(filtrar(todos, |c| &c.nombre, filtro.texto, ventana))
+        Ok(filtrar(todos, coincide, filtro.texto, ventana))
     }
 
     async fn obtener(&self, id: &EntidadId) -> Result<Cliente> {
@@ -116,8 +125,10 @@ impl InventarioModule for Demo {
             existencia: None,
             extra: Default::default(),
         });
+        let coincide =
+            |a: &Articulo, texto: &str| minusculas_sin_acentos(&a.nombre).contains(texto);
         let ventana = ventana(filtro.limite, filtro.pagina)?;
-        Ok(filtrar(todos, |a| &a.nombre, filtro.texto, ventana))
+        Ok(filtrar(todos, coincide, filtro.texto, ventana))
     }
 
     async fn entrada(&self, _entrada: NuevaEntrada) -> Result<DocumentoInventario> {
@@ -174,5 +185,41 @@ impl SecurityAudit for Demo {
                 waived: None,
             }],
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn clientes(texto: &str) -> Vec<i64> {
+        let filtro = FiltroClientes {
+            texto: Some(texto.into()),
+            ..Default::default()
+        };
+        let encontrados = Demo.listar(filtro).await.unwrap();
+        encontrados.iter().filter_map(|c| c.id.como_i64()).collect()
+    }
+
+    /// Si no lo encuentra, un agente concluye que el cliente no existe.
+    #[tokio::test]
+    async fn busca_sin_distinguir_mayusculas_ni_acentos() {
+        for texto in ["Peña", "PEÑA", "pena", "Pen\u{303}a"] {
+            assert_eq!(clientes(texto).await, [3], "{texto}");
+        }
+        let filtro = FiltroArticulos {
+            texto: Some("MARTILLO DE UNA".into()),
+            ..Default::default()
+        };
+        assert_eq!(Demo.articulos(filtro).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn busca_el_rfc_con_o_sin_separadores() {
+        for texto in ["XEXX010101000", "xexx-010101-000", "XEXX 010101 000"] {
+            assert_eq!(clientes(texto).await, [5], "{texto}");
+        }
+        assert_eq!(clientes("xaxx-010101").await, [1, 2, 3, 4]);
+        assert!(clientes("-").await.is_empty());
     }
 }

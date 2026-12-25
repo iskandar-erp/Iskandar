@@ -32,8 +32,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use iskandar_core::{
     models::{
-        ventana, Articulo, DocumentoInventario, EntidadId, FiltroArticulos, NuevaEntrada,
-        NuevaSalida,
+        minusculas_sin_acentos, ventana, Articulo, DocumentoInventario, EntidadId, FiltroArticulos,
+        NuevaEntrada, NuevaSalida,
     },
     IskandarError, InventarioModule, Result,
 };
@@ -41,6 +41,7 @@ use iskandar_core::{
 use crate::dll::{MicrosipDll, RowReader};
 use crate::models::MicrosipConfig;
 use crate::provider::run_blocking;
+use crate::texto::sql_sin_acentos;
 
 pub struct ArticulosMicrosip {
     pub(crate) dll: Arc<MicrosipDll>,
@@ -71,53 +72,49 @@ fn map_row(row: &RowReader) -> Result<Articulo> {
     })
 }
 
+/// SQL y parámetros de una página de artículos.
+fn consulta(filtro: &FiltroArticulos) -> Result<(String, Vec<(&'static str, String)>)> {
+    let (limite, saltar) = ventana(filtro.limite, filtro.pagina)?;
+    // El valor se pasa como parámetro enlazado — nunca interpolado.
+    let (condicion, params) = match &filtro.texto {
+        None => (String::new(), vec![]),
+        Some(texto) => (
+            format!("AND {} CONTAINING :texto", sql_sin_acentos("a.NOMBRE")),
+            vec![("texto", minusculas_sin_acentos(texto))],
+        ),
+    };
+    // limite y saltar son enteros de Rust, seguro interpolarlos. El id
+    // desempata los nombres repetidos: sin él, dos páginas podrían traer al
+    // mismo.
+    //
+    // LEFT JOIN a PRECIOS_ARTICULOS filtrado (en el ON, no en el WHERE,
+    // mismo patrón que ES_DIR_PPAL en clientes.rs) a la lista de precios
+    // cuya PRECIOS_EMPRESA.ID_INTERNO = 'L' ("Precio de lista"). Un
+    // artículo sin fila en esa lista queda con pa.PRECIO = NULL →
+    // precio_lista = None (nunca 0).
+    let sql = format!(
+        "SELECT FIRST {limite} SKIP {saltar} a.ARTICULO_ID, a.NOMBRE, pa.PRECIO \
+         FROM ARTICULOS a \
+         LEFT JOIN PRECIOS_ARTICULOS pa \
+             ON pa.ARTICULO_ID = a.ARTICULO_ID \
+             AND pa.PRECIO_EMPRESA_ID = ( \
+                 SELECT pe.PRECIO_EMPRESA_ID FROM PRECIOS_EMPRESA pe \
+                 WHERE pe.ID_INTERNO = 'L') \
+         WHERE a.ESTATUS = 'A' {condicion} \
+         ORDER BY a.NOMBRE, a.ARTICULO_ID"
+    );
+    Ok((sql, params))
+}
+
 #[async_trait]
 impl InventarioModule for ArticulosMicrosip {
     async fn articulos(&self, filtro: FiltroArticulos) -> Result<Vec<Articulo>> {
         let dll = self.dll.clone();
         let config = self.config.clone();
 
-        let (limite, saltar) = ventana(filtro.limite, filtro.pagina)?;
-        // Ambos son enteros de Rust, seguro interpolarlos. El id desempata
-        // los nombres repetidos: sin él, dos páginas podrían traer al mismo.
-        //
-        // LEFT JOIN a PRECIOS_ARTICULOS filtrado (en el ON, no en el WHERE,
-        // mismo patrón que ES_DIR_PPAL en clientes.rs) a la lista de precios
-        // cuya PRECIOS_EMPRESA.ID_INTERNO = 'L' ("Precio de lista"). Un
-        // artículo sin fila en esa lista queda con pa.PRECIO = NULL →
-        // precio_lista = None (nunca 0).
-        const JOIN_PRECIO: &str = "LEFT JOIN PRECIOS_ARTICULOS pa \
-                 ON pa.ARTICULO_ID = a.ARTICULO_ID \
-                 AND pa.PRECIO_EMPRESA_ID = ( \
-                     SELECT pe.PRECIO_EMPRESA_ID FROM PRECIOS_EMPRESA pe \
-                     WHERE pe.ID_INTERNO = 'L')";
-        let (sql, owned_params) = match &filtro.texto {
-            None => (
-                format!(
-                    "SELECT FIRST {limite} SKIP {saltar} a.ARTICULO_ID, a.NOMBRE, pa.PRECIO \
-                     FROM ARTICULOS a \
-                     {JOIN_PRECIO} \
-                     WHERE a.ESTATUS = 'A' \
-                     ORDER BY a.NOMBRE, a.ARTICULO_ID"
-                ),
-                vec![],
-            ),
-            Some(texto) => (
-                format!(
-                    "SELECT FIRST {limite} SKIP {saltar} a.ARTICULO_ID, a.NOMBRE, pa.PRECIO \
-                     FROM ARTICULOS a \
-                     {JOIN_PRECIO} \
-                     WHERE a.ESTATUS = 'A' AND UPPER(a.NOMBRE) CONTAINING UPPER(:texto) \
-                     ORDER BY a.NOMBRE, a.ARTICULO_ID"
-                ),
-                // El valor se pasa como parámetro enlazado — nunca interpolado.
-                vec![("texto".to_string(), texto.clone())],
-            ),
-        };
-
+        let (sql, params) = consulta(&filtro)?;
         run_blocking(move || {
-            let params: Vec<(&str, &str)> =
-                owned_params.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+            let params: Vec<(&str, &str)> = params.iter().map(|(n, v)| (*n, v.as_str())).collect();
             let handle = dll.connect(&config.db_path, &config.usuario, &config.password)?;
             let resultado = dll.query(handle, &sql, &params, map_row);
             dll.disconnect(handle).ok();
@@ -136,5 +133,34 @@ impl InventarioModule for ArticulosMicrosip {
         Err(IskandarError::NotImplemented(
             "microsip::inventario::salida — flujo NuevaSalida/RenglonSalida/AplicaSalida pendiente",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn buscar(texto: Option<&str>) -> (String, Vec<(&'static str, String)>) {
+        consulta(&FiltroArticulos {
+            texto: texto.map(Into::into),
+            limite: Some(20),
+            pagina: Some(3),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn busca_por_nombre_sin_acentos() {
+        let (sql, params) = buscar(Some("BALÓN"));
+        assert_eq!(params, [("texto", "balon".to_string())]);
+        assert!(sql.contains("a.ESTATUS = 'A' AND "), "{sql}");
+        assert!(sql.contains("CONTAINING :texto ORDER"), "{sql}");
+    }
+
+    #[test]
+    fn sin_texto_trae_la_pagina_sin_filtrar() {
+        let (sql, params) = buscar(None);
+        assert!(params.is_empty() && !sql.contains("CONTAINING"), "{sql}");
+        assert!(sql.contains("FIRST 20 SKIP 40"), "{sql}");
     }
 }

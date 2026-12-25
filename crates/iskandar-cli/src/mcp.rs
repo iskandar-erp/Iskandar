@@ -73,7 +73,8 @@ struct DeTabla {
 struct Busqueda {
     /// Nombre del provider, tal como lo da `estado`.
     provider: String,
-    /// Texto a buscar. Si se omite, lista todos por orden alfabético.
+    /// Texto a buscar, sin distinguir mayúsculas ni acentos. Si se omite,
+    /// lista todos por orden alfabético.
     #[serde(default)]
     texto: String,
     /// Resultados por página.
@@ -219,7 +220,8 @@ impl Servidor {
     }
 
     #[tool(
-        description = "Busca clientes por nombre o identificador fiscal (RFC, NIT, RUC...).",
+        description = "Busca clientes por nombre o identificador fiscal (RFC, NIT, RUC...), con o \
+                       sin guiones.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn buscar_clientes(&self, Parameters(b): Parameters<Busqueda>) -> CallToolResult {

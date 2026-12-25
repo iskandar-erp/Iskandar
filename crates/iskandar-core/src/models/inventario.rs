@@ -20,6 +20,7 @@ pub struct Articulo {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FiltroArticulos {
+    /// Búsqueda libre sobre el nombre, sin distinguir mayúsculas ni acentos.
     pub texto: Option<String>,
     pub limite: Option<u32>,
     /// A partir de 1; `None` = la primera.

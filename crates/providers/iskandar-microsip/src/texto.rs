@@ -1,4 +1,5 @@
-//! Conversión del texto que entrega `ApiMicrosip.dll`.
+//! Conversión del texto que entrega `ApiMicrosip.dll` y comparación del que
+//! está guardado en la base.
 
 use encoding_rs::WINDOWS_1252;
 
@@ -17,6 +18,26 @@ pub(crate) fn decodificar(buf: &[u8]) -> String {
             .0
             .into_owned(),
     }
+}
+
+/// Expresión SQL para buscar en `columna` con `CONTAINING` sin distinguir
+/// mayúsculas ni acentos; ñ y n también son iguales.
+///
+/// - Pasa por NONE para tomar los bytes tal cual. Convertir de ISO8859_1 a
+///   WIN1252 falla con un solo registro que tenga comillas de Word (`3/4”`),
+///   y con él fallaría toda la búsqueda.
+/// - WIN_PTBR viene con Firebird. Las colaciones UNICODE dependen además de la
+///   versión de ICU, y son más lentas.
+/// - El parámetro que se compare toma este mismo tipo, así que no necesita
+///   CAST. El largo solo tiene que superar al de la columna y al del texto.
+///
+/// Probada en Firebird 3.0.10 y 5.0.3. SUPUESTO NO VERIFICADO: que la DLL la
+/// acepta, y que la base no es UTF8; ahí no encontraría los nombres con acento.
+pub(crate) fn sql_sin_acentos(columna: &str) -> String {
+    format!(
+        "CAST(CAST({columna} AS VARCHAR(1000) CHARACTER SET NONE) \
+         AS VARCHAR(1000) CHARACTER SET WIN1252) COLLATE WIN_PTBR"
+    )
 }
 
 #[cfg(test)]
